@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/src/db';
-import { expenses, tripMembers, users, expenseSplits } from '@/src/db/schema';
-import { eq, desc } from 'drizzle-orm';
+import { expenses, tripMembers, users, expenseSplits, expenseAudits } from '@/src/db/schema';
+import { eq, desc, inArray } from 'drizzle-orm';
 import {
   apiError,
   findNonMembers,
@@ -41,14 +41,58 @@ export async function GET(
           id: users.id,
           name: users.name,
           email: users.email,
+          avatarUrl: users.avatarUrl,
         },
       })
       .from(expenses)
       .innerJoin(users, eq(expenses.paidById, users.id))
       .where(eq(expenses.tripId, parsedId.tripId))
-      .orderBy(desc(expenses.createdAt));
+      .orderBy(desc(expenses.date), desc(expenses.createdAt));
 
-    return NextResponse.json({ expenses: tripExpenses });
+    const expenseIds = tripExpenses.map((e) => e.id);
+    const splitRows =
+      expenseIds.length > 0
+        ? await db
+            .select({
+              expenseId: expenseSplits.expenseId,
+              userId: expenseSplits.userId,
+              amountCents: expenseSplits.amountCents,
+              percentage: expenseSplits.percentage,
+              userName: users.name,
+              userEmail: users.email,
+            })
+            .from(expenseSplits)
+            .innerJoin(users, eq(expenseSplits.userId, users.id))
+            .where(inArray(expenseSplits.expenseId, expenseIds))
+        : [];
+
+    const splitsByExpense: Record<number, typeof splitRows> = {};
+    for (const row of splitRows) {
+      if (!splitsByExpense[row.expenseId]) splitsByExpense[row.expenseId] = [];
+      splitsByExpense[row.expenseId].push(row);
+    }
+
+    const enriched = tripExpenses.map((ex) => {
+      const exSplits = splitsByExpense[ex.id] || [];
+      const mySplit = exSplits.find((s) => s.userId === access.user.id);
+      const myShareCents = mySplit ? mySplit.amountCents : 0;
+      const iPaid = ex.paidBy.id === access.user.id;
+      // Positive = you lent money; Negative = you borrowed money; 0 = not involved / settled.
+      const myNetCents = iPaid ? ex.amountCents - myShareCents : -myShareCents;
+
+      return {
+        ...ex,
+        splits: exSplits,
+        myShareCents,
+        myNetCents,
+        involved: iPaid || Boolean(mySplit),
+      };
+    });
+
+    return NextResponse.json({
+      expenses: enriched,
+      currentUserId: access.user.id,
+    });
   } catch (error) {
     console.error('Error fetching expenses:', error);
     return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
@@ -91,7 +135,6 @@ export async function POST(
   } = parsed.data;
 
   try {
-    // Security check: paidById AND every split/participant userId MUST belong to this trip.
     const referencedUserIds = [
       paidById,
       ...(participantIds || []),
@@ -107,7 +150,6 @@ export async function POST(
     }
 
     const newExpense = await db.transaction(async (tx) => {
-      // 1. Create the expense record (in integer cents).
       const [insertedExpense] = await tx
         .insert(expenses)
         .values({
@@ -122,7 +164,6 @@ export async function POST(
         })
         .returning();
 
-      // 2. Build split rows in integer cents so they ALWAYS sum to amountCents.
       if (splitType === 'equal') {
         let targetUserIds: number[];
         if (participantIds && participantIds.length > 0) {
@@ -173,6 +214,13 @@ export async function POST(
           }))
         );
       }
+
+      await tx.insert(expenseAudits).values({
+        expenseId: insertedExpense.id,
+        changedById: access.user.id,
+        changeType: 'create',
+        afterData: insertedExpense,
+      });
 
       return insertedExpense;
     });

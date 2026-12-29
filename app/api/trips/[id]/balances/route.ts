@@ -1,13 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/src/db';
-import { expenses, expenseSplits, tripMembers, users, settlements } from '@/src/db/schema';
-import { eq, and } from 'drizzle-orm';
+import {
+  expenses,
+  expenseSplits,
+  tripMembers,
+  users,
+  settlements,
+} from '@/src/db/schema';
+import { eq, and, desc } from 'drizzle-orm';
 import { apiError, parseTripId, requireTripMember } from '@/src/lib/trip-access';
 
 interface BalanceUser {
   id: number;
   name: string | null;
   email: string;
+  avatarUrl: string | null;
 }
 
 interface MemberBalance {
@@ -29,15 +36,21 @@ export async function GET(
   if ('response' in access) return access.response;
 
   try {
-    // 1. Get all members in the trip so members with $0 balance are still included.
     const members = await db
-      .select({ id: users.id, name: users.name, email: users.email })
+      .select({
+        id: users.id,
+        name: users.name,
+        email: users.email,
+        avatarUrl: users.avatarUrl,
+      })
       .from(tripMembers)
       .innerJoin(users, eq(tripMembers.userId, users.id))
       .where(eq(tripMembers.tripId, parsedId.tripId));
 
+    const userById: Record<number, BalanceUser> = {};
     const balanceMap: Record<number, MemberBalance> = {};
     for (const m of members) {
+      userById[m.id] = m;
       balanceMap[m.id] = {
         user: m,
         netBalanceCents: 0,
@@ -46,38 +59,37 @@ export async function GET(
       };
     }
 
-    // 2. Fetch all expenses for this trip.
-    const tripExpenses = await db
-      .select({
-        paidById: expenses.paidById,
-        amountCents: expenses.amountCents,
-      })
-      .from(expenses)
-      .where(eq(expenses.tripId, parsedId.tripId));
+    const [tripExpenses, tripSplits, tripSettlements] = await Promise.all([
+      db
+        .select({
+          paidById: expenses.paidById,
+          amountCents: expenses.amountCents,
+        })
+        .from(expenses)
+        .where(eq(expenses.tripId, parsedId.tripId)),
+      db
+        .select({
+          userId: expenseSplits.userId,
+          amountCents: expenseSplits.amountCents,
+        })
+        .from(expenseSplits)
+        .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
+        .where(eq(expenses.tripId, parsedId.tripId)),
+      db
+        .select({
+          id: settlements.id,
+          fromUserId: settlements.fromUserId,
+          toUserId: settlements.toUserId,
+          amountCents: settlements.amountCents,
+          status: settlements.status,
+          settledAt: settlements.settledAt,
+          note: settlements.note,
+        })
+        .from(settlements)
+        .where(and(eq(settlements.tripId, parsedId.tripId), eq(settlements.status, 'settled')))
+        .orderBy(desc(settlements.settledAt)),
+    ]);
 
-    // 3. Fetch all expense splits for this trip.
-    const tripSplits = await db
-      .select({
-        userId: expenseSplits.userId,
-        amountCents: expenseSplits.amountCents,
-      })
-      .from(expenseSplits)
-      .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
-      .where(eq(expenses.tripId, parsedId.tripId));
-
-    // 4. Fetch all completed (settled) settlements for this trip.
-    const tripSettlements = await db
-      .select({
-        fromUserId: settlements.fromUserId,
-        toUserId: settlements.toUserId,
-        amountCents: settlements.amountCents,
-      })
-      .from(settlements)
-      .where(
-        and(eq(settlements.tripId, parsedId.tripId), eq(settlements.status, 'settled'))
-      );
-
-    // Every calculation below uses pure INTEGER CENTS — no floating-point errors.
     for (const ex of tripExpenses) {
       if (balanceMap[ex.paidById]) {
         balanceMap[ex.paidById].totalPaidCents += ex.amountCents;
@@ -94,16 +106,13 @@ export async function GET(
 
     for (const st of tripSettlements) {
       if (balanceMap[st.fromUserId]) {
-        // Payer settled part of their debt, so their balance moves toward zero / positive.
         balanceMap[st.fromUserId].netBalanceCents += st.amountCents;
       }
       if (balanceMap[st.toUserId]) {
-        // Receiver got paid back, so what they are owed decreases.
         balanceMap[st.toUserId].netBalanceCents -= st.amountCents;
       }
     }
 
-    // Greedy debt simplification: repeatedly match the biggest debtor with the biggest creditor.
     const debtors: { id: number; amountCents: number }[] = [];
     const creditors: { id: number; amountCents: number }[] = [];
 
@@ -146,9 +155,31 @@ export async function GET(
       if (creditor.amountCents === 0) j++;
     }
 
+    const history = tripSettlements.map((st) => ({
+      id: st.id,
+      amountCents: st.amountCents,
+      status: st.status,
+      settledAt: st.settledAt,
+      note: st.note,
+      fromUser: userById[st.fromUserId] || {
+        id: st.fromUserId,
+        name: 'Member',
+        email: '',
+        avatarUrl: null,
+      },
+      toUser: userById[st.toUserId] || {
+        id: st.toUserId,
+        name: 'Member',
+        email: '',
+        avatarUrl: null,
+      },
+    }));
+
     return NextResponse.json({
       balances: Object.values(balanceMap),
       proposedSettlements,
+      settlementHistory: history,
+      currentUserId: access.user.id,
     });
   } catch (error) {
     console.error('Error fetching balances:', error);

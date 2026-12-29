@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/src/db';
-import { trips, tripMembers, invites } from '@/src/db/schema';
+import { trips, tripMembers, invites, users } from '@/src/db/schema';
 import { eq, and, gt } from 'drizzle-orm';
 import { apiError, requireUser } from '@/src/lib/trip-access';
 
@@ -15,6 +15,7 @@ export async function GET(
       .select({
         tripName: trips.name,
         tripDescription: trips.description,
+        tripType: trips.type,
         tripId: trips.id,
         archivedAt: trips.archivedAt,
       })
@@ -30,8 +31,22 @@ export async function GET(
       return apiError(410, 'This trip has been archived and cannot be joined', 'TRIP_ARCHIVED');
     }
 
-    const { tripId, tripName, tripDescription } = inviteData[0];
-    return NextResponse.json({ trip: { tripId, tripName, tripDescription } });
+    const { tripId, tripName, tripDescription, tripType } = inviteData[0];
+
+    const members = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        avatarUrl: users.avatarUrl,
+      })
+      .from(tripMembers)
+      .innerJoin(users, eq(tripMembers.userId, users.id))
+      .where(eq(tripMembers.tripId, tripId))
+      .limit(6);
+
+    return NextResponse.json({
+      trip: { tripId, tripName, tripDescription, tripType, members },
+    });
   } catch (error) {
     console.error('Error fetching invite:', error);
     return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
@@ -67,8 +82,6 @@ export async function POST(
 
     const tripId = inviteData[0].tripId;
 
-    // Rely on the unique constraint on (trip_id, user_id) so concurrent double-clicks
-    // never create duplicate rows or throw a 500 error.
     await db
       .insert(tripMembers)
       .values({
