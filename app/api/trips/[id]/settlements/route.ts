@@ -1,45 +1,69 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser } from '@/src/lib/auth-server';
 import { db } from '@/src/db';
-import { settlements, tripMembers } from '@/src/db/schema';
-import { eq, and } from 'drizzle-orm';
+import { settlements } from '@/src/db/schema';
+import {
+  apiError,
+  findNonMembers,
+  parseTripId,
+  requireTripMember,
+} from '@/src/lib/trip-access';
+import { createSettlementSchema, formatZodError } from '@/lib/schemas';
 
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const tripId = parseInt(id, 10);
-  if (isNaN(tripId)) return NextResponse.json({ error: 'Invalid trip ID' }, { status: 400 });
+  const parsedId = parseTripId(id);
+  if ('response' in parsedId) return parsedId.response;
 
-  const user = await getAuthenticatedUser(req);
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const access = await requireTripMember(req, parsedId.tripId);
+  if ('response' in access) return access.response;
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return apiError(400, 'Invalid JSON body', 'INVALID_JSON');
+  }
+
+  const parsed = createSettlementSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiError(400, formatZodError(parsed.error), 'VALIDATION_ERROR');
+  }
+
+  const { fromUserId, toUserId, amountCents, note } = parsed.data;
 
   try {
-    // Verify membership
-    const membership = await db
-      .select()
-      .from(tripMembers)
-      .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, user.id)));
-
-    if (membership.length === 0) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
+    // Security check 1: both users must be members of this trip.
+    const nonMembers = await findNonMembers(parsedId.tripId, [fromUserId, toUserId]);
+    if (nonMembers.length > 0) {
+      return apiError(
+        400,
+        'Both payer and receiver must be members of this trip',
+        'NON_MEMBER_USER'
+      );
     }
 
-    const body = await req.json();
-    const { fromUserId, toUserId, amount } = body;
-
-    if (!fromUserId || !toUserId || !amount) {
-      return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
+    // Security check 2: only the payer, receiver, or a trip admin may record this settlement.
+    const isParty = access.user.id === fromUserId || access.user.id === toUserId;
+    const isAdmin = access.role === 'admin';
+    if (!isParty && !isAdmin) {
+      return apiError(
+        403,
+        'Only the payer, receiver, or a trip admin can record this settlement',
+        'FORBIDDEN'
+      );
     }
 
     const [insertedSettlement] = await db
       .insert(settlements)
       .values({
-        tripId,
-        fromUserId: parseInt(fromUserId, 10),
-        toUserId: parseInt(toUserId, 10),
-        amount: parseFloat(amount),
+        tripId: parsedId.tripId,
+        fromUserId,
+        toUserId,
+        amountCents,
+        note: note || null,
         status: 'settled',
         settledAt: new Date(),
       })
@@ -48,6 +72,6 @@ export async function POST(
     return NextResponse.json({ settlement: insertedSettlement }, { status: 201 });
   } catch (error) {
     console.error('Error creating settlement:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }

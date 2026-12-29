@@ -7,6 +7,7 @@ import { signOut } from 'firebase/auth';
 import { useRouter } from 'next/navigation';
 import { ThemeToggle } from '@/src/components/ThemeToggle';
 import { cn, getAvatarColor } from '@/lib/utils';
+import { apiFetch } from '@/lib/api';
 
 interface Trip {
   id: number;
@@ -32,14 +33,8 @@ export default function TripsDashboard() {
   useEffect(() => {
     const fetchTrips = async () => {
       try {
-        const token = await user?.getIdToken();
-        const res = await fetch('/api/trips', {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setTrips(data.trips);
-        }
+        const data = await apiFetch<{ trips: Trip[] }>('/api/trips');
+        setTrips(data.trips);
       } catch (error) {
         console.error('Failed to fetch trips:', error);
       } finally {
@@ -57,30 +52,21 @@ export default function TripsDashboard() {
     if (!newTripName.trim()) return;
 
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch('/api/trips', {
+      const data = await apiFetch<{ trip: Trip }>('/api/trips', {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({
+        body: {
           name: newTripName,
           description: newTripDesc,
           type: newTripType,
-          baseCurrency: 'USD'
-        })
+          baseCurrency: 'USD',
+        },
       });
-
-      if (res.ok) {
-        const data = await res.json();
-        setTrips([data.trip, ...trips]);
-        setIsModalOpen(false);
-        setNewTripName('');
-        setNewTripDesc('');
-        setNewTripType('Travel');
-        router.push(`/trips/${data.trip.id}`);
-      }
+      setTrips([data.trip, ...trips]);
+      setIsModalOpen(false);
+      setNewTripName('');
+      setNewTripDesc('');
+      setNewTripType('Travel');
+      router.push(`/trips/${data.trip.id}`);
     } catch (error) {
       console.error('Failed to create trip:', error);
     }

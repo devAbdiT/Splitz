@@ -1,141 +1,157 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser } from '@/src/lib/auth-server';
 import { db } from '@/src/db';
 import { expenses, expenseSplits, tripMembers, users, settlements } from '@/src/db/schema';
 import { eq, and } from 'drizzle-orm';
+import { apiError, parseTripId, requireTripMember } from '@/src/lib/trip-access';
+
+interface BalanceUser {
+  id: number;
+  name: string | null;
+  email: string;
+}
+
+interface MemberBalance {
+  user: BalanceUser;
+  netBalanceCents: number;
+  totalPaidCents: number;
+  totalOwedCents: number;
+}
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const tripId = parseInt(id, 10);
-  if (isNaN(tripId)) return NextResponse.json({ error: 'Invalid trip ID' }, { status: 400 });
+  const parsedId = parseTripId(id);
+  if ('response' in parsedId) return parsedId.response;
 
-  const user = await getAuthenticatedUser(req);
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const access = await requireTripMember(req, parsedId.tripId);
+  if ('response' in access) return access.response;
 
   try {
-    // Verify membership
-    const membership = await db
-      .select()
-      .from(tripMembers)
-      .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, user.id)));
-
-    if (membership.length === 0) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
-    }
-
-    // 1. Get all members in the trip to ensure we include those with 0 balance
+    // 1. Get all members in the trip so members with $0 balance are still included.
     const members = await db
       .select({ id: users.id, name: users.name, email: users.email })
       .from(tripMembers)
       .innerJoin(users, eq(tripMembers.userId, users.id))
-      .where(eq(tripMembers.tripId, tripId));
+      .where(eq(tripMembers.tripId, parsedId.tripId));
 
-    // Initialize balances
-    const balanceMap: Record<number, { user: any; netBalance: number; totalPaid: number; totalOwed: number }> = {};
+    const balanceMap: Record<number, MemberBalance> = {};
     for (const m of members) {
-      balanceMap[m.id] = { user: m, netBalance: 0, totalPaid: 0, totalOwed: 0 };
+      balanceMap[m.id] = {
+        user: m,
+        netBalanceCents: 0,
+        totalPaidCents: 0,
+        totalOwedCents: 0,
+      };
     }
 
-    // 2. Fetch all expenses
+    // 2. Fetch all expenses for this trip.
     const tripExpenses = await db
-      .select()
+      .select({
+        paidById: expenses.paidById,
+        amountCents: expenses.amountCents,
+      })
       .from(expenses)
-      .where(eq(expenses.tripId, tripId));
+      .where(eq(expenses.tripId, parsedId.tripId));
 
-    // 3. Fetch all splits
-    // We only want splits for expenses that belong to this trip
-    // Easiest is to join expenseSplits with expenses
+    // 3. Fetch all expense splits for this trip.
     const tripSplits = await db
-      .select({ userId: expenseSplits.userId, amount: expenseSplits.amount })
+      .select({
+        userId: expenseSplits.userId,
+        amountCents: expenseSplits.amountCents,
+      })
       .from(expenseSplits)
       .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
-      .where(eq(expenses.tripId, tripId));
+      .where(eq(expenses.tripId, parsedId.tripId));
 
-    // 4. Fetch all settled settlements
+    // 4. Fetch all completed (settled) settlements for this trip.
     const tripSettlements = await db
-      .select()
+      .select({
+        fromUserId: settlements.fromUserId,
+        toUserId: settlements.toUserId,
+        amountCents: settlements.amountCents,
+      })
       .from(settlements)
-      .where(and(eq(settlements.tripId, tripId), eq(settlements.status, 'settled')));
+      .where(
+        and(eq(settlements.tripId, parsedId.tripId), eq(settlements.status, 'settled'))
+      );
 
-    // Calculate Paid
+    // Every calculation below uses pure INTEGER CENTS — no floating-point errors.
     for (const ex of tripExpenses) {
       if (balanceMap[ex.paidById]) {
-        balanceMap[ex.paidById].totalPaid += ex.amount;
-        balanceMap[ex.paidById].netBalance += ex.amount;
+        balanceMap[ex.paidById].totalPaidCents += ex.amountCents;
+        balanceMap[ex.paidById].netBalanceCents += ex.amountCents;
       }
     }
 
-    // Calculate Owed
     for (const split of tripSplits) {
       if (balanceMap[split.userId]) {
-        balanceMap[split.userId].totalOwed += split.amount;
-        balanceMap[split.userId].netBalance -= split.amount;
+        balanceMap[split.userId].totalOwedCents += split.amountCents;
+        balanceMap[split.userId].netBalanceCents -= split.amountCents;
       }
     }
 
-    // Adjust for Settlements
     for (const st of tripSettlements) {
       if (balanceMap[st.fromUserId]) {
-        balanceMap[st.fromUserId].netBalance += st.amount; // From user paid a debt, their net balance increases (less negative)
+        // Payer settled part of their debt, so their balance moves toward zero / positive.
+        balanceMap[st.fromUserId].netBalanceCents += st.amountCents;
       }
       if (balanceMap[st.toUserId]) {
-        balanceMap[st.toUserId].netBalance -= st.amount; // To user received debt payment, their net balance decreases
+        // Receiver got paid back, so what they are owed decreases.
+        balanceMap[st.toUserId].netBalanceCents -= st.amountCents;
       }
     }
 
-    // Prepare Debt matching (simplification algorithm)
-    const debtors: { id: number; amount: number }[] = [];
-    const creditors: { id: number; amount: number }[] = [];
+    // Greedy debt simplification: repeatedly match the biggest debtor with the biggest creditor.
+    const debtors: { id: number; amountCents: number }[] = [];
+    const creditors: { id: number; amountCents: number }[] = [];
 
-    Object.values(balanceMap).forEach(b => {
-      // Fix floating point errors (e.g. 0.000000001)
-      const roundedBalance = Math.round(b.netBalance * 100) / 100;
-      b.netBalance = roundedBalance;
-      
-      if (roundedBalance < 0) {
-        debtors.push({ id: b.user.id, amount: Math.abs(roundedBalance) });
-      } else if (roundedBalance > 0) {
-        creditors.push({ id: b.user.id, amount: roundedBalance });
+    for (const b of Object.values(balanceMap)) {
+      if (b.netBalanceCents < 0) {
+        debtors.push({ id: b.user.id, amountCents: Math.abs(b.netBalanceCents) });
+      } else if (b.netBalanceCents > 0) {
+        creditors.push({ id: b.user.id, amountCents: b.netBalanceCents });
       }
-    });
+    }
 
-    // Sort by largest amount first
-    debtors.sort((a, b) => b.amount - a.amount);
-    creditors.sort((a, b) => b.amount - a.amount);
+    debtors.sort((a, b) => b.amountCents - a.amountCents);
+    creditors.sort((a, b) => b.amountCents - a.amountCents);
 
-    const proposedSettlements = [];
-    let i = 0; // debtors index
-    let j = 0; // creditors index
+    const proposedSettlements: {
+      fromUser: BalanceUser;
+      toUser: BalanceUser;
+      amountCents: number;
+    }[] = [];
 
+    let i = 0;
+    let j = 0;
     while (i < debtors.length && j < creditors.length) {
       const debtor = debtors[i];
       const creditor = creditors[j];
+      const transferCents = Math.min(debtor.amountCents, creditor.amountCents);
 
-      const amount = Math.min(debtor.amount, creditor.amount);
+      if (transferCents > 0) {
+        proposedSettlements.push({
+          fromUser: balanceMap[debtor.id].user,
+          toUser: balanceMap[creditor.id].user,
+          amountCents: transferCents,
+        });
+      }
 
-      proposedSettlements.push({
-        fromUser: balanceMap[debtor.id].user,
-        toUser: balanceMap[creditor.id].user,
-        amount: Math.round(amount * 100) / 100
-      });
+      debtor.amountCents -= transferCents;
+      creditor.amountCents -= transferCents;
 
-      debtor.amount -= amount;
-      creditor.amount -= amount;
-
-      if (debtor.amount < 0.01) i++;
-      if (creditor.amount < 0.01) j++;
+      if (debtor.amountCents === 0) i++;
+      if (creditor.amountCents === 0) j++;
     }
 
     return NextResponse.json({
       balances: Object.values(balanceMap),
-      proposedSettlements
+      proposedSettlements,
     });
-
   } catch (error) {
     console.error('Error fetching balances:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }
