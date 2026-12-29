@@ -8,6 +8,9 @@ import { useRouter, useParams } from 'next/navigation';
 import Image from 'next/image';
 import { ThemeToggle } from '@/src/components/ThemeToggle';
 import { cn, getAvatarColor } from '@/lib/utils';
+import { apiFetch, ApiError } from '@/lib/api';
+import { formatMoney, toCents } from '@/lib/money';
+import { EXPENSE_CATEGORIES } from '@/lib/schemas';
 
 interface TripData {
   id: number;
@@ -37,7 +40,7 @@ interface Expense {
     name: string;
     email: string;
   };
-  amount: number;
+  amountCents: number;
   splitType: string;
 }
 
@@ -62,7 +65,7 @@ export default function TripDashboard() {
   const [newExpenseDesc, setNewExpenseDesc] = useState('');
   const [newExpenseAmount, setNewExpenseAmount] = useState('');
   const [newExpenseDate, setNewExpenseDate] = useState(new Date().toISOString().split('T')[0]);
-  const [newExpenseCategory, setNewExpenseCategory] = useState('Food & Dining');
+  const [newExpenseCategory, setNewExpenseCategory] = useState<string>('Food');
   const [newExpensePaidBy, setNewExpensePaidBy] = useState('');
 
   // Invite Modal State
@@ -80,7 +83,7 @@ export default function TripDashboard() {
   const [isArchiving, setIsArchiving] = useState(false);
 
   // Sorting & Filtering state
-  const [sortConfig, setSortConfig] = useState<{ key: 'date' | 'amount'; direction: 'asc' | 'desc' } | null>(null);
+  const [sortConfig, setSortConfig] = useState<{ key: 'date' | 'amountCents'; direction: 'asc' | 'desc' } | null>(null);
   const [filterStartDate, setFilterStartDate] = useState<string>('');
   const [filterEndDate, setFilterEndDate] = useState<string>('');
 
@@ -117,7 +120,7 @@ export default function TripDashboard() {
     return sortableItems;
   }, [expenses, sortConfig, filterStartDate, filterEndDate]);
 
-  const requestSort = (key: 'date' | 'amount') => {
+  const requestSort = (key: 'date' | 'amountCents') => {
     let direction: 'asc' | 'desc' = 'desc';
     if (sortConfig && sortConfig.key === key && sortConfig.direction === 'desc') {
       direction = 'asc';
@@ -127,36 +130,21 @@ export default function TripDashboard() {
 
   const fetchTripData = async () => {
     try {
-      const token = await user?.getIdToken();
-      const [tripRes, membersRes, expensesRes, balancesRes] = await Promise.all([
-        fetch(`/api/trips/${params.id}`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`/api/trips/${params.id}/members`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`/api/trips/${params.id}/expenses`, { headers: { Authorization: `Bearer ${token}` } }),
-        fetch(`/api/trips/${params.id}/balances`, { headers: { Authorization: `Bearer ${token}` } })
+      const [tripData, membersData, expensesData, balancesData] = await Promise.all([
+        apiFetch<{ trip: TripData; role: string }>(`/api/trips/${params.id}`),
+        apiFetch<{ members: Member[] }>(`/api/trips/${params.id}/members`),
+        apiFetch<{ expenses: Expense[] }>(`/api/trips/${params.id}/expenses`),
+        apiFetch<{ balances: any[]; proposedSettlements: any[] }>(`/api/trips/${params.id}/balances`),
       ]);
 
-      if (tripRes.ok && membersRes.ok) {
-        const tripData = await tripRes.json();
-        const membersData = await membersRes.json();
-        setTrip(tripData.trip);
-        setRole(tripData.role);
-        setMembers(membersData.members);
-        
-        if (expensesRes.ok) {
-          const expensesData = await expensesRes.json();
-          setExpenses(expensesData.expenses);
-        }
-        
-        if (balancesRes.ok) {
-          const balancesData = await balancesRes.json();
-          setBalances(balancesData.balances || []);
-          setProposedSettlements(balancesData.proposedSettlements || []);
-        }
-      } else {
-        setError('Trip not found or unauthorized');
-      }
+      setTrip(tripData.trip);
+      setRole(tripData.role);
+      setMembers(membersData.members);
+      setExpenses(expensesData.expenses);
+      setBalances(balancesData.balances || []);
+      setProposedSettlements(balancesData.proposedSettlements || []);
     } catch (err) {
-      setError('Failed to fetch trip details');
+      setError(err instanceof ApiError ? err.message : 'Failed to fetch trip details');
     } finally {
       setLoading(false);
     }
@@ -168,20 +156,13 @@ export default function TripDashboard() {
     }
   }, [user, params.id]);
 
-  const handleSettleUp = async (fromUserId: number, toUserId: number, amount: number) => {
+  const handleSettleUp = async (fromUserId: number, toUserId: number, amountCents: number) => {
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch(`/api/trips/${params.id}/settlements`, {
+      await apiFetch(`/api/trips/${params.id}/settlements`, {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({ fromUserId, toUserId, amount })
+        body: { fromUserId, toUserId, amountCents },
       });
-      if (res.ok) {
-        await fetchTripData();
-      }
+      await fetchTripData();
     } catch (err) {
       console.error('Failed to settle up:', err);
     }
@@ -190,31 +171,25 @@ export default function TripDashboard() {
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newExpenseDesc || !newExpenseAmount || !newExpenseDate || !newExpensePaidBy) return;
-    
+
     setAddExpenseLoading(true);
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch(`/api/trips/${params.id}/expenses`, {
+      const amountCents = toCents(newExpenseAmount);
+      await apiFetch(`/api/trips/${params.id}/expenses`, {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({
+        body: {
           description: newExpenseDesc,
-          amount: newExpenseAmount,
+          amountCents,
           date: newExpenseDate,
           category: newExpenseCategory,
-          paidById: newExpensePaidBy,
-          splitType: 'equal' // default to equal for now
-        })
+          paidById: parseInt(newExpensePaidBy, 10),
+          splitType: 'equal',
+        },
       });
-      if (res.ok) {
-        setIsAddExpenseModalOpen(false);
-        setNewExpenseDesc('');
-        setNewExpenseAmount('');
-        await fetchTripData(); // refresh data
-      }
+      setIsAddExpenseModalOpen(false);
+      setNewExpenseDesc('');
+      setNewExpenseAmount('');
+      await fetchTripData();
     } catch (err) {
       console.error('Failed to add expense:', err);
     } finally {
@@ -226,18 +201,14 @@ export default function TripDashboard() {
     setInviteLoading(true);
     setIsInviteModalOpen(true);
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch(`/api/trips/${params.id}/invite`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setInviteUrl(data.inviteUrl);
-        setQrCodeUrl(data.qrCodeUrl);
-      }
+      const data = await apiFetch<{ inviteUrl: string; qrCodeUrl: string }>(
+        `/api/trips/${params.id}/invite`,
+        { method: 'POST' }
+      );
+      setInviteUrl(data.inviteUrl);
+      setQrCodeUrl(data.qrCodeUrl);
     } catch (err) {
-      console.error('Failed to generate invite');
+      console.error('Failed to generate invite:', err);
     } finally {
       setInviteLoading(false);
     }
@@ -257,26 +228,18 @@ export default function TripDashboard() {
     if (!editTripName.trim()) return;
     setIsSavingSettings(true);
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch(`/api/trips/${params.id}`, {
+      const data = await apiFetch<{ trip: TripData }>(`/api/trips/${params.id}`, {
         method: 'PUT',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({
+        body: {
           name: editTripName,
           description: editTripDesc,
-          type: editTripType
-        })
+          type: editTripType,
+        },
       });
-      if (res.ok) {
-        const data = await res.json();
-        setTrip(data.trip);
-        setIsSettingsModalOpen(false);
-      }
+      setTrip(data.trip);
+      setIsSettingsModalOpen(false);
     } catch (err) {
-      console.error('Failed to update trip');
+      console.error('Failed to update trip:', err);
     } finally {
       setIsSavingSettings(false);
     }
@@ -286,16 +249,10 @@ export default function TripDashboard() {
     if (!confirm('Are you sure you want to archive this trip?')) return;
     setIsArchiving(true);
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch(`/api/trips/${params.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) {
-        router.push('/');
-      }
+      await apiFetch(`/api/trips/${params.id}`, { method: 'DELETE' });
+      router.push('/');
     } catch (err) {
-      console.error('Failed to archive trip');
+      console.error('Failed to archive trip:', err);
       setIsArchiving(false);
     }
   };
@@ -394,7 +351,7 @@ export default function TripDashboard() {
             <div className="bg-white dark:bg-slate-900 p-5 border border-slate-200 dark:border-slate-800 rounded-lg shadow-sm">
               <p className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest mb-1">Total Spent</p>
               <p className="text-3xl font-black text-slate-900 dark:text-slate-50">
-                ${expenses.reduce((sum, e) => sum + (typeof e.amount === 'number' ? e.amount : parseFloat(e.amount as any)), 0).toFixed(2)}
+                {formatMoney(expenses.reduce((sum, e) => sum + e.amountCents, 0), trip?.baseCurrency || 'USD')}
               </p>
               <div className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-medium">{expenses.length} expenses recorded</div>
             </div>
@@ -402,13 +359,13 @@ export default function TripDashboard() {
               <p className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest mb-1">Your Balance</p>
               {(() => {
                 const myBalanceObj = balances.find(b => b.user.email === user?.email);
-                const netBalance = myBalanceObj ? myBalanceObj.netBalance : 0;
-                const isOwed = netBalance > 0;
-                const isOwes = netBalance < 0;
+                const netBalanceCents = myBalanceObj ? myBalanceObj.netBalanceCents : 0;
+                const isOwed = netBalanceCents > 0;
+                const isOwes = netBalanceCents < 0;
                 return (
                   <>
                     <p className={`text-3xl font-black ${isOwed ? 'text-emerald-600 dark:text-emerald-500' : isOwes ? 'text-rose-600 dark:text-rose-500' : 'text-slate-900 dark:text-slate-50'}`}>
-                      {netBalance > 0 ? '+' : ''}${netBalance.toFixed(2)}
+                      {netBalanceCents > 0 ? '+' : ''}{formatMoney(netBalanceCents, trip?.baseCurrency || 'USD')}
                     </p>
                     <div className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-medium">
                       {isOwed ? 'You get back' : isOwes ? 'You owe' : 'Settled up'}
@@ -501,11 +458,11 @@ export default function TripDashboard() {
                       <th className="px-4 sm:px-6 py-3 border-b dark:border-slate-800">Paid By</th>
                       <th 
                         className="px-4 sm:px-6 py-3 border-b dark:border-slate-800 text-right cursor-pointer hover:text-slate-600 dark:hover:text-slate-300 transition-colors group"
-                        onClick={() => requestSort('amount')}
+                        onClick={() => requestSort('amountCents')}
                       >
                         <div className="flex items-center justify-end gap-1">
-                          <span className={`text-xs ${sortConfig?.key === 'amount' ? 'text-emerald-500 opacity-100' : 'opacity-0 group-hover:opacity-50'}`}>
-                            {sortConfig?.key === 'amount' && sortConfig.direction === 'asc' ? '↑' : '↓'}
+                          <span className={`text-xs ${sortConfig?.key === 'amountCents' ? 'text-emerald-500 opacity-100' : 'opacity-0 group-hover:opacity-50'}`}>
+                            {sortConfig?.key === 'amountCents' && sortConfig.direction === 'asc' ? '↑' : '↓'}
                           </span>
                           Amount
                         </div>
@@ -545,7 +502,7 @@ export default function TripDashboard() {
                               {isYou ? 'You' : (expense.paidBy.name || expense.paidBy.email.split('@')[0])}
                             </td>
                             <td className={`px-4 sm:px-6 py-4 text-right font-bold italic ${isYou ? 'text-emerald-900 dark:text-emerald-100' : 'text-slate-900 dark:text-slate-100'}`}>
-                              ${typeof expense.amount === 'number' ? expense.amount.toFixed(2) : parseFloat(expense.amount as any).toFixed(2)}
+                              {formatMoney(expense.amountCents, trip?.baseCurrency || 'USD')}
                             </td>
                             <td className="px-4 sm:px-6 py-4 text-center">
                               <span className={isYou 
@@ -601,13 +558,13 @@ export default function TripDashboard() {
                                 <span className="font-bold">{isMeReceiving ? 'You' : (settlement.toUser.name || settlement.toUser.email.split('@')[0])}</span>
                               </p>
                               <p className="text-lg font-black text-rose-600 dark:text-rose-500">
-                                ${settlement.amount.toFixed(2)}
+                                {formatMoney(settlement.amountCents, trip?.baseCurrency || 'USD')}
                               </p>
                             </div>
                           </div>
                           
                           <button 
-                            onClick={() => handleSettleUp(settlement.fromUser.id, settlement.toUser.id, settlement.amount)}
+                            onClick={() => handleSettleUp(settlement.fromUser.id, settlement.toUser.id, settlement.amountCents)}
                             className="px-4 py-2 bg-slate-900 dark:bg-slate-700 text-white rounded text-xs font-bold uppercase tracking-widest hover:bg-slate-800 dark:hover:bg-slate-600 transition-colors"
                           >
                             Mark Settled
@@ -836,11 +793,9 @@ export default function TripDashboard() {
                     onChange={(e) => setNewExpenseCategory(e.target.value)}
                     className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500"
                   >
-                    <option>Food & Dining</option>
-                    <option>Transport</option>
-                    <option>Lodging</option>
-                    <option>Activities</option>
-                    <option>General</option>
+                    {EXPENSE_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
                   </select>
                 </div>
                 <div className="flex flex-col gap-1">

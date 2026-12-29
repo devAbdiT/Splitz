@@ -1,37 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser } from '@/src/lib/auth-server';
 import { db } from '@/src/db';
 import { expenses, tripMembers, users, expenseSplits } from '@/src/db/schema';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, desc } from 'drizzle-orm';
+import {
+  apiError,
+  findNonMembers,
+  parseTripId,
+  requireTripMember,
+} from '@/src/lib/trip-access';
+import { createExpenseSchema, formatZodError } from '@/lib/schemas';
+import {
+  splitEvenly,
+  validateCustomSplit,
+  validatePercentageSplit,
+} from '@/lib/money';
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const tripId = parseInt(id, 10);
-  if (isNaN(tripId)) return NextResponse.json({ error: 'Invalid trip ID' }, { status: 400 });
+  const parsedId = parseTripId(id);
+  if ('response' in parsedId) return parsedId.response;
 
-  const user = await getAuthenticatedUser(req);
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const access = await requireTripMember(req, parsedId.tripId);
+  if ('response' in access) return access.response;
 
   try {
-    // Verify membership
-    const membership = await db
-      .select()
-      .from(tripMembers)
-      .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, user.id)));
-
-    if (membership.length === 0) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
-    }
-
-    // Fetch expenses with paidBy user info
     const tripExpenses = await db
       .select({
         id: expenses.id,
         description: expenses.description,
-        amount: expenses.amount,
+        amountCents: expenses.amountCents,
         currency: expenses.currency,
         date: expenses.date,
         category: expenses.category,
@@ -40,18 +40,18 @@ export async function GET(
         paidBy: {
           id: users.id,
           name: users.name,
-          email: users.email
-        }
+          email: users.email,
+        },
       })
       .from(expenses)
       .innerJoin(users, eq(expenses.paidById, users.id))
-      .where(eq(expenses.tripId, tripId))
+      .where(eq(expenses.tripId, parsedId.tripId))
       .orderBy(desc(expenses.createdAt));
 
     return NextResponse.json({ expenses: tripExpenses });
   } catch (error) {
     console.error('Error fetching expenses:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }
 
@@ -60,62 +60,118 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const tripId = parseInt(id, 10);
-  if (isNaN(tripId)) return NextResponse.json({ error: 'Invalid trip ID' }, { status: 400 });
+  const parsedId = parseTripId(id);
+  if ('response' in parsedId) return parsedId.response;
 
-  const user = await getAuthenticatedUser(req);
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const access = await requireTripMember(req, parsedId.tripId);
+  if ('response' in access) return access.response;
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return apiError(400, 'Invalid JSON body', 'INVALID_JSON');
+  }
+
+  const parsed = createExpenseSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiError(400, formatZodError(parsed.error), 'VALIDATION_ERROR');
+  }
+
+  const {
+    description,
+    amountCents,
+    currency,
+    date,
+    category,
+    paidById,
+    splitType,
+    participantIds,
+    splits,
+  } = parsed.data;
 
   try {
-    // Verify membership
-    const membership = await db
-      .select()
-      .from(tripMembers)
-      .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, user.id)));
-
-    if (membership.length === 0) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
-    }
-
-    const body = await req.json();
-    const { description, amount, date, category, paidById, splitType } = body;
-
-    if (!description || !amount || !date || !paidById) {
-      return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
+    // Security check: paidById AND every split/participant userId MUST belong to this trip.
+    const referencedUserIds = [
+      paidById,
+      ...(participantIds || []),
+      ...(splits ? splits.map((s) => s.userId) : []),
+    ];
+    const nonMembers = await findNonMembers(parsedId.tripId, referencedUserIds);
+    if (nonMembers.length > 0) {
+      return apiError(
+        400,
+        'Payer and all split participants must be members of this trip',
+        'NON_MEMBER_USER'
+      );
     }
 
     const newExpense = await db.transaction(async (tx) => {
-      // 1. Create the expense
+      // 1. Create the expense record (in integer cents).
       const [insertedExpense] = await tx
         .insert(expenses)
         .values({
-          tripId,
+          tripId: parsedId.tripId,
           description,
-          amount: parseFloat(amount),
+          amountCents,
+          currency: currency || access.trip.baseCurrency || 'USD',
           date,
-          category: category || 'General',
-          paidById: parseInt(paidById, 10),
-          splitType: splitType || 'equal',
+          category,
+          paidById,
+          splitType,
         })
         .returning();
 
-      // 2. We can automatically create splits here if we want to build the "Settle Up" logic
-      // For now, let's keep it simple and just do 'equal' split logic by fetching all members
-      if (insertedExpense.splitType === 'equal') {
-         const allMembers = await tx
-           .select({ userId: tripMembers.userId })
-           .from(tripMembers)
-           .where(eq(tripMembers.tripId, tripId));
+      // 2. Build split rows in integer cents so they ALWAYS sum to amountCents.
+      if (splitType === 'equal') {
+        let targetUserIds: number[];
+        if (participantIds && participantIds.length > 0) {
+          targetUserIds = Array.from(new Set(participantIds));
+        } else {
+          const allMembers = await tx
+            .select({ userId: tripMembers.userId })
+            .from(tripMembers)
+            .where(eq(tripMembers.tripId, parsedId.tripId));
+          targetUserIds = allMembers.map((m) => m.userId);
+        }
 
-         if (allMembers.length > 0) {
-           const splitAmount = insertedExpense.amount / allMembers.length;
-           const splitsToInsert = allMembers.map(m => ({
-             expenseId: insertedExpense.id,
-             userId: m.userId,
-             amount: splitAmount
-           }));
-           await tx.insert(expenseSplits).values(splitsToInsert);
-         }
+        const shares = splitEvenly(amountCents, targetUserIds.length);
+        await tx.insert(expenseSplits).values(
+          targetUserIds.map((userId, idx) => ({
+            expenseId: insertedExpense.id,
+            userId,
+            amountCents: shares[idx],
+          }))
+        );
+      } else if (splitType === 'custom' && splits) {
+        const check = validateCustomSplit(
+          amountCents,
+          splits.map((s) => ({ userId: s.userId, amountCents: s.amountCents ?? 0 }))
+        );
+        if (!check.valid) throw new Error(check.error);
+
+        await tx.insert(expenseSplits).values(
+          check.data.map((s) => ({
+            expenseId: insertedExpense.id,
+            userId: s.userId,
+            amountCents: s.amountCents,
+          }))
+        );
+      } else if (splitType === 'percentage' && splits) {
+        const check = validatePercentageSplit(
+          amountCents,
+          splits.map((s) => ({ userId: s.userId, percentage: s.percentage ?? 0 }))
+        );
+        if (!check.valid) throw new Error(check.error);
+
+        await tx.insert(expenseSplits).values(
+          check.data.map((s) => ({
+            expenseId: insertedExpense.id,
+            userId: s.userId,
+            amountCents: s.amountCents,
+            percentage: s.percentage,
+          }))
+        );
       }
 
       return insertedExpense;
@@ -124,6 +180,6 @@ export async function POST(
     return NextResponse.json({ expense: newExpense }, { status: 201 });
   } catch (error) {
     console.error('Error creating expense:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }

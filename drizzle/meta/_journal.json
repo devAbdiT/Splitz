@@ -8,6 +8,13 @@
       "when": 1798572474089,
       "tag": "0000_cold_mockingbird",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798578000000,
+      "tag": "0001_cents_indexes_constraints",
+      "breakpoints": true
     }
   ]
 }
