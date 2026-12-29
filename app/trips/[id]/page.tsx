@@ -472,6 +472,7 @@ export default function TripDashboardPage() {
               setExpenseSheetOpen(open);
               if (!open) setEditingExpense(null);
             }}
+            tripId={tripId}
             currency={currency}
             members={members}
             currentUserId={currentUserId}

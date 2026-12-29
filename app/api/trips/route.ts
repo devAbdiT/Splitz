@@ -66,19 +66,19 @@ export async function GET(req: NextRequest) {
         .select({
           tripId: expenses.tripId,
           paidById: expenses.paidById,
-          amountCents: expenses.amountCents,
+          amountCents: expenses.baseAmountCents,
         })
         .from(expenses)
-        .where(inArray(expenses.tripId, tripIds)),
+        .where(and(inArray(expenses.tripId, tripIds), isNull(expenses.deletedAt))),
       db
         .select({
           tripId: expenses.tripId,
           userId: expenseSplits.userId,
-          amountCents: expenseSplits.amountCents,
+          amountCents: expenseSplits.baseAmountCents,
         })
         .from(expenseSplits)
         .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
-        .where(inArray(expenses.tripId, tripIds)),
+        .where(and(inArray(expenses.tripId, tripIds), isNull(expenses.deletedAt))),
       db
         .select({
           tripId: settlements.tripId,

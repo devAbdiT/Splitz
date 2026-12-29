@@ -13,24 +13,31 @@ import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { TripExpense } from './types';
 
-interface AuditRow {
+interface FormattedAuditRow {
   id: number;
   changeType: string;
+  actor: string;
+  message: string;
+  relativeTime: string;
   at: string;
-  changedByName: string | null;
-  changedByEmail: string;
 }
 
 interface ExpenseDetailResponse {
-  expense: { id: number };
+  expense: {
+    id: number;
+    receiptUrl?: string | null;
+    exchangeRate?: number | null;
+    baseAmountCents?: number;
+  };
   splits: {
     userId: number;
     amountCents: number;
+    baseAmountCents?: number;
     percentage: number | null;
     userName: string | null;
     userEmail: string;
   }[];
-  audits: AuditRow[];
+  audits: FormattedAuditRow[];
 }
 
 interface ExpenseDetailSheetProps {
@@ -61,6 +68,9 @@ export function ExpenseDetailSheet({
 
   if (!expense) return null;
   const meta = getCategoryMeta(expense.category);
+  const receiptUrl = data?.expense.receiptUrl || expense.receiptUrl;
+  const expCurrency = expense.currency || currency;
+  const isForeign = expCurrency.toUpperCase() !== currency.toUpperCase();
 
   return (
     <ResponsiveSheet
@@ -85,10 +95,33 @@ export function ExpenseDetailSheet({
               </Badge>
             </div>
           </div>
-          <p className="text-[26px] font-extrabold text-ink tabular-nums">
-            {formatMoney(expense.amountCents, currency)}
-          </p>
+          <div className="text-right">
+            <p className="text-[26px] font-extrabold text-ink tabular-nums">
+              {formatMoney(expense.amountCents, expCurrency)}
+            </p>
+            {isForeign && (data?.expense.baseAmountCents || expense.baseAmountCents) ? (
+              <p className="text-[12px] text-muted tabular-nums">
+                ≈ {formatMoney(data?.expense.baseAmountCents || expense.baseAmountCents || 0, currency)}
+              </p>
+            ) : null}
+          </div>
         </div>
+
+        {/* Receipt thumbnail */}
+        {receiptUrl && (
+          <a
+            href={receiptUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="block rounded-[12px] border border-border overflow-hidden hover:opacity-90 transition-opacity"
+          >
+            <img
+              src={receiptUrl}
+              alt="Receipt attachment"
+              className="max-h-56 w-full object-cover"
+            />
+          </a>
+        )}
 
         {/* Split breakdown */}
         <div>
@@ -111,7 +144,7 @@ export function ExpenseDetailSheet({
                     )}
                   </span>
                   <span className="font-semibold text-ink tabular-nums">
-                    {formatMoney(split.amountCents, currency)}
+                    {formatMoney(split.amountCents, expCurrency)}
                   </span>
                 </div>
               ))}
@@ -124,18 +157,14 @@ export function ExpenseDetailSheet({
           <>
             <Separator />
             <div>
-              <h3 className="text-[14px] font-semibold text-ink mb-2">History</h3>
-              <ul className="flex flex-col gap-1.5">
+              <h3 className="text-[14px] font-semibold text-ink mb-2">Activity history</h3>
+              <ul className="flex flex-col gap-2">
                 {data.audits.map((a) => (
                   <li key={a.id} className="text-[13px] text-muted">
-                    <span className="font-medium text-ink capitalize">{a.changeType}d</span> by{' '}
-                    {a.changedByName || a.changedByEmail.split('@')[0]} •{' '}
-                    {new Date(a.at).toLocaleDateString('en-US', {
-                      month: 'short',
-                      day: 'numeric',
-                      hour: 'numeric',
-                      minute: '2-digit',
-                    })}
+                    <span className="text-ink">{a.message}</span>
+                    {a.relativeTime && (
+                      <span className="text-muted"> • {a.relativeTime}</span>
+                    )}
                   </li>
                 ))}
               </ul>

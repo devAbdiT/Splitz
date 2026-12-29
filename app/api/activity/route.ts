@@ -47,7 +47,7 @@ export async function GET(req: NextRequest) {
         })
         .from(expenses)
         .innerJoin(users, eq(expenses.paidById, users.id))
-        .where(inArray(expenses.tripId, tripIds))
+        .where(and(inArray(expenses.tripId, tripIds), isNull(expenses.deletedAt)))
         .orderBy(desc(expenses.createdAt))
         .limit(40),
       db

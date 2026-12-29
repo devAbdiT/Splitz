@@ -2,9 +2,12 @@
 
 import * as React from 'react';
 import { Camera, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { EXPENSE_CATEGORIES } from '@/lib/schemas';
 import { formatMoney, splitEvenly, toCents } from '@/lib/money';
-import { getCategoryMeta, getInitials, toIsoDate } from '@/lib/ui-constants';
+import { apiFetch } from '@/lib/api';
+import { uploadReceiptImage, validateReceiptFile } from '@/lib/receipt-upload';
+import { CURRENCIES, getCategoryMeta, getInitials, toIsoDate } from '@/lib/ui-constants';
 import { ResponsiveSheet } from '@/components/ui/responsive-sheet';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -17,6 +20,8 @@ export interface ExpenseSubmitPayload {
   description: string;
   amountCents: number;
   currency: string;
+  exchangeRate?: number;
+  receiptUrl?: string | null;
   date: string;
   category: (typeof EXPENSE_CATEGORIES)[number];
   paidById: number;
@@ -28,6 +33,7 @@ export interface ExpenseSubmitPayload {
 interface ExpenseFormSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  tripId?: number;
   currency: string;
   members: TripMember[];
   currentUserId?: number;
@@ -38,6 +44,7 @@ interface ExpenseFormSheetProps {
 export function ExpenseFormSheet({
   open,
   onOpenChange,
+  tripId,
   currency,
   members,
   currentUserId,
@@ -45,6 +52,9 @@ export function ExpenseFormSheet({
   onSubmitExpense,
 }: ExpenseFormSheetProps) {
   const [amountInput, setAmountInput] = React.useState('');
+  const [expenseCurrency, setExpenseCurrency] = React.useState(currency);
+  const [exchangeRateInput, setExchangeRateInput] = React.useState('1');
+  const [rateFallbackNeeded, setRateFallbackNeeded] = React.useState(false);
   const [description, setDescription] = React.useState('');
   const [category, setCategory] = React.useState<(typeof EXPENSE_CATEGORIES)[number]>('Food');
   const [date, setDate] = React.useState(toIsoDate(new Date()));
@@ -53,6 +63,7 @@ export function ExpenseFormSheet({
   const [selectedIds, setSelectedIds] = React.useState<number[]>([]);
   const [customAmounts, setCustomAmounts] = React.useState<Record<number, string>>({});
   const [percentages, setPercentages] = React.useState<Record<number, string>>({});
+  const [receiptFile, setReceiptFile] = React.useState<File | null>(null);
   const [receiptPreview, setReceiptPreview] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
 
@@ -62,6 +73,11 @@ export function ExpenseFormSheet({
 
     if (editingExpense) {
       setAmountInput((editingExpense.amountCents / 100).toFixed(2));
+      setExpenseCurrency(editingExpense.currency || currency);
+      setExchangeRateInput(String(editingExpense.exchangeRate || 1));
+      setRateFallbackNeeded(false);
+      setReceiptFile(null);
+      setReceiptPreview(editingExpense.receiptUrl || null);
       setDescription(editingExpense.description);
       setCategory(
         (EXPENSE_CATEGORIES.includes(editingExpense.category as never)
@@ -91,6 +107,9 @@ export function ExpenseFormSheet({
       setPercentages(nextPct);
     } else {
       setAmountInput('');
+      setExpenseCurrency(currency);
+      setExchangeRateInput('1');
+      setRateFallbackNeeded(false);
       setDescription('');
       setCategory('Food');
       setDate(toIsoDate(new Date()));
@@ -99,9 +118,36 @@ export function ExpenseFormSheet({
       setSelectedIds(members.map((m) => m.id));
       setCustomAmounts({});
       setPercentages({});
+      setReceiptFile(null);
       setReceiptPreview(null);
     }
-  }, [open, editingExpense, members, currentUserId]);
+  }, [open, editingExpense, members, currentUserId, currency]);
+
+  // Fetch cached live exchange rate when expense currency differs from trip base currency.
+  React.useEffect(() => {
+    if (!open) return;
+    if (expenseCurrency.toUpperCase() === currency.toUpperCase()) {
+      setExchangeRateInput('1');
+      setRateFallbackNeeded(false);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{ rate: number }>(
+      `/api/rates?from=${encodeURIComponent(expenseCurrency)}&to=${encodeURIComponent(currency)}`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setExchangeRateInput(String(res.rate));
+        setRateFallbackNeeded(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRateFallbackNeeded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, expenseCurrency, currency]);
 
   let totalCents = 0;
   let amountValid = false;
@@ -166,6 +212,12 @@ export function ExpenseFormSheet({
   const handleReceiptChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const err = validateReceiptFile(file);
+    if (err) {
+      toast.error(err);
+      return;
+    }
+    setReceiptFile(file);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') setReceiptPreview(reader.result);
@@ -179,10 +231,28 @@ export function ExpenseFormSheet({
 
     setSubmitting(true);
     try {
+      let receiptUrl: string | null | undefined = editingExpense?.receiptUrl ?? null;
+      if (receiptFile && tripId) {
+        try {
+          receiptUrl = await uploadReceiptImage(tripId, receiptFile);
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : 'Receipt upload failed');
+          return;
+        }
+      } else if (!receiptPreview) {
+        receiptUrl = null;
+      }
+
+      const parsedRate = Number(exchangeRateInput);
       const payload: ExpenseSubmitPayload = {
         description: description.trim(),
         amountCents: totalCents,
-        currency,
+        currency: expenseCurrency,
+        exchangeRate:
+          expenseCurrency !== currency && Number.isFinite(parsedRate) && parsedRate > 0
+            ? parsedRate
+            : undefined,
+        receiptUrl,
         date,
         category,
         paidById,
@@ -219,20 +289,48 @@ export function ExpenseFormSheet({
       title={editingExpense ? 'Edit expense' : 'Add expense'}
     >
       <form onSubmit={handleSubmit} className="flex flex-col gap-4 pt-1">
-        {/* Big amount input */}
-        <div className="flex items-center gap-2 rounded-[16px] border border-border bg-surface-muted px-4 py-3">
-          <span className="rounded-full bg-surface border border-border px-2.5 py-1 text-[13px] font-bold text-ink shrink-0">
-            {currency}
-          </span>
-          <input
-            type="text"
-            inputMode="decimal"
-            value={amountInput}
-            onChange={(e) => setAmountInput(e.target.value)}
-            placeholder="0.00"
-            aria-label="Expense amount"
-            className="w-full bg-transparent text-[32px] font-extrabold text-ink placeholder:text-muted/50 focus:outline-none tabular-nums"
-          />
+        {/* Big amount input with currency selector */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2 rounded-[16px] border border-border bg-surface-muted px-4 py-3">
+            <select
+              value={expenseCurrency}
+              onChange={(e) => setExpenseCurrency(e.target.value)}
+              aria-label="Expense currency"
+              className="rounded-full bg-surface border border-border px-2.5 py-1 text-[13px] font-bold text-ink shrink-0 cursor-pointer"
+            >
+              {CURRENCIES.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.code}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={amountInput}
+              onChange={(e) => setAmountInput(e.target.value)}
+              placeholder="0.00"
+              aria-label="Expense amount"
+              className="w-full bg-transparent text-[32px] font-extrabold text-ink placeholder:text-muted/50 focus:outline-none tabular-nums"
+            />
+          </div>
+          {expenseCurrency !== currency && (
+            <div className="flex items-center justify-between gap-2 text-[12px] text-muted px-1">
+              <span>
+                {rateFallbackNeeded
+                  ? 'Live rate unavailable — enter manually:'
+                  : `1 ${expenseCurrency} = ${exchangeRateInput} ${currency}`}
+              </span>
+              <Input
+                type="number"
+                step="0.0001"
+                value={exchangeRateInput}
+                onChange={(e) => setExchangeRateInput(e.target.value)}
+                className="h-8 w-24 text-right text-[12px] tabular-nums"
+                aria-label="Exchange rate"
+              />
+            </div>
+          )}
         </div>
 
         {/* Description & Date */}

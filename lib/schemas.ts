@@ -85,6 +85,8 @@ const expenseBaseSchema = z.object({
   description: z.string().trim().min(1, 'Description is required').max(200, 'Description is too long'),
   amountCents: amountCentsSchema,
   currency: currencySchema.optional().default('USD'),
+  exchangeRate: z.number().finite().positive('Exchange rate must be positive').max(100_000).optional(),
+  receiptUrl: z.string().trim().url('Receipt URL must be valid').max(1500).optional().nullable(),
   date: dateStringSchema,
   category: z.enum(EXPENSE_CATEGORIES).optional().default('General'),
   paidById: positiveIdSchema,

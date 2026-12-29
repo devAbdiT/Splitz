@@ -30,9 +30,13 @@ export interface TripExpense {
   description: string;
   amountCents: number;
   currency: string;
+  exchangeRate?: number | null;
+  baseAmountCents?: number;
   date: string;
   category: string | null;
   splitType: string;
+  receiptUrl?: string | null;
+  createdById?: number | null;
   createdAt: string;
   paidBy: {
     id: number;

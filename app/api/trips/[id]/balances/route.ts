@@ -7,7 +7,7 @@ import {
   users,
   settlements,
 } from '@/src/db/schema';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, isNull } from 'drizzle-orm';
 import { apiError, parseTripId, requireTripMember } from '@/src/lib/trip-access';
 
 interface BalanceUser {
@@ -59,22 +59,24 @@ export async function GET(
       };
     }
 
+    // All balances are computed in the trip's base currency using baseAmountCents,
+    // and ignore soft-deleted expenses (deletedAt IS NULL).
     const [tripExpenses, tripSplits, tripSettlements] = await Promise.all([
       db
         .select({
           paidById: expenses.paidById,
-          amountCents: expenses.amountCents,
+          baseAmountCents: expenses.baseAmountCents,
         })
         .from(expenses)
-        .where(eq(expenses.tripId, parsedId.tripId)),
+        .where(and(eq(expenses.tripId, parsedId.tripId), isNull(expenses.deletedAt))),
       db
         .select({
           userId: expenseSplits.userId,
-          amountCents: expenseSplits.amountCents,
+          baseAmountCents: expenseSplits.baseAmountCents,
         })
         .from(expenseSplits)
         .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
-        .where(eq(expenses.tripId, parsedId.tripId)),
+        .where(and(eq(expenses.tripId, parsedId.tripId), isNull(expenses.deletedAt))),
       db
         .select({
           id: settlements.id,
@@ -92,15 +94,15 @@ export async function GET(
 
     for (const ex of tripExpenses) {
       if (balanceMap[ex.paidById]) {
-        balanceMap[ex.paidById].totalPaidCents += ex.amountCents;
-        balanceMap[ex.paidById].netBalanceCents += ex.amountCents;
+        balanceMap[ex.paidById].totalPaidCents += ex.baseAmountCents;
+        balanceMap[ex.paidById].netBalanceCents += ex.baseAmountCents;
       }
     }
 
     for (const split of tripSplits) {
       if (balanceMap[split.userId]) {
-        balanceMap[split.userId].totalOwedCents += split.amountCents;
-        balanceMap[split.userId].netBalanceCents -= split.amountCents;
+        balanceMap[split.userId].totalOwedCents += split.baseAmountCents;
+        balanceMap[split.userId].netBalanceCents -= split.baseAmountCents;
       }
     }
 
