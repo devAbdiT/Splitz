@@ -1,6 +1,7 @@
 'use client';
 
 import * as React from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   ResponsiveContainer,
   PieChart,
@@ -17,74 +18,78 @@ import {
 } from 'recharts';
 import { FileDown } from 'lucide-react';
 import { toast } from 'sonner';
+import { auth } from '@/src/lib/firebase';
+import { apiFetch } from '@/lib/api';
 import { formatMoney } from '@/lib/money';
 import { formatDateHeader, getCategoryMeta } from '@/lib/ui-constants';
 import { Button } from '@/components/ui/button';
-import type { MemberBalance, SettlementHistoryItem, TripExpense } from './types';
+import { Skeleton } from '@/components/ui/skeleton';
+import type { SettlementHistoryItem, TripExpense } from './types';
+
+interface InsightsApiResponse {
+  currency: string;
+  totalSpentCents: number;
+  expenseCount: number;
+  categoryTotals: { category: string; amountCents: number; percentage: number }[];
+  memberTotals: {
+    userId: number;
+    name: string;
+    paidCents: number;
+    owedCents: number;
+    netCents: number;
+  }[];
+  dailyTotals: { date: string; amountCents: number }[];
+}
 
 interface InsightsTabProps {
+  tripId: number;
+  tripName: string;
   currency: string;
   expenses: TripExpense[];
-  balances: MemberBalance[];
   settlementHistory: SettlementHistoryItem[];
 }
 
 export function InsightsTab({
+  tripId,
+  tripName,
   currency,
   expenses,
-  balances,
   settlementHistory,
 }: InsightsTabProps) {
-  const totalSpentCents = React.useMemo(
-    () => expenses.reduce((sum, e) => sum + e.amountCents, 0),
-    [expenses]
-  );
+  const [exporting, setExporting] = React.useState(false);
 
-  // Spend by category (donut chart)
-  const categoryData = React.useMemo(() => {
-    const map = new Map<string, number>();
-    for (const ex of expenses) {
-      const cat = ex.category || 'General';
-      map.set(cat, (map.get(cat) || 0) + ex.amountCents);
+  const { data, isLoading } = useQuery<InsightsApiResponse>({
+    queryKey: ['trip-insights', tripId],
+    queryFn: () => apiFetch<InsightsApiResponse>(`/api/trips/${tripId}/insights`),
+    enabled: Number.isFinite(tripId),
+  });
+
+  const handleExportPdf = async () => {
+    setExporting(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      const res = await fetch(`/api/trips/${tripId}/export/pdf`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new Error('Export failed');
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${tripName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-summary.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success('PDF exported');
+    } catch {
+      toast.error('Could not export PDF');
+    } finally {
+      setExporting(false);
     }
-    return Array.from(map.entries())
-      .map(([name, cents]) => ({
-        name,
-        cents,
-        value: Number((cents / 100).toFixed(2)),
-        pct: totalSpentCents > 0 ? Math.round((cents / totalSpentCents) * 100) : 0,
-        color: getCategoryMeta(name).color,
-        emoji: getCategoryMeta(name).emoji,
-      }))
-      .sort((a, b) => b.cents - a.cents);
-  }, [expenses, totalSpentCents]);
+  };
 
-  // Total paid per member (horizontal bar chart)
-  const memberPaidData = React.useMemo(() => {
-    return balances
-      .map((b) => ({
-        name: b.user.name || b.user.email.split('@')[0],
-        paid: Number((b.totalPaidCents / 100).toFixed(2)),
-        cents: b.totalPaidCents,
-      }))
-      .sort((a, b) => b.cents - a.cents);
-  }, [balances]);
-
-  // Spend per day timeline (area chart)
-  const dailyData = React.useMemo(() => {
-    const map = new Map<string, number>();
-    for (const ex of expenses) {
-      map.set(ex.date, (map.get(ex.date) || 0) + ex.amountCents);
-    }
-    return Array.from(map.entries())
-      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-      .map(([date, cents]) => ({
-        date: formatDateHeader(date),
-        amount: Number((cents / 100).toFixed(2)),
-      }));
-  }, [expenses]);
-
-  // Chronological activity feed from real expenses + settlements
   const activityFeed = React.useMemo(() => {
     const items = [
       ...expenses.map((e) => ({
@@ -97,7 +102,7 @@ export function InsightsTab({
       })),
       ...settlementHistory.map((s) => ({
         id: `set-${s.id}`,
-        title: 'Payment settled',
+        title: s.status === 'settled' ? 'Payment settled' : 'Payment pending',
         subtitle: `${s.fromUser.name || 'Member'} paid ${s.toUser.name || 'Member'}`,
         amountCents: s.amountCents,
         timestamp: s.settledAt || new Date().toISOString(),
@@ -109,7 +114,16 @@ export function InsightsTab({
     );
   }, [expenses, settlementHistory]);
 
-  if (expenses.length === 0) {
+  if (isLoading) {
+    return (
+      <div className="flex flex-col gap-4">
+        <Skeleton className="h-56 w-full rounded-[16px]" />
+        <Skeleton className="h-56 w-full rounded-[16px]" />
+      </div>
+    );
+  }
+
+  if (!data || data.expenseCount === 0) {
     return (
       <div className="card-surface p-10 flex flex-col items-center text-center gap-2">
         <span className="text-[36px]" aria-hidden="true">📊</span>
@@ -121,23 +135,41 @@ export function InsightsTab({
     );
   }
 
+  const categoryData = data.categoryTotals.map((c) => ({
+    name: c.category,
+    cents: c.amountCents,
+    value: Number((c.amountCents / 100).toFixed(2)),
+    pct: c.percentage,
+    color: getCategoryMeta(c.category).color,
+    emoji: getCategoryMeta(c.category).emoji,
+  }));
+
+  const memberPaidData = data.memberTotals.map((m) => ({
+    name: m.name,
+    paid: Number((m.paidCents / 100).toFixed(2)),
+    cents: m.paidCents,
+  }));
+
+  const dailyData = data.dailyTotals.map((d) => ({
+    date: formatDateHeader(d.date),
+    amount: Number((d.amountCents / 100).toFixed(2)),
+  }));
+
   return (
     <div className="flex flex-col gap-5">
-      {/* Header action */}
       <div className="flex items-center justify-between gap-3">
         <div>
           <h2 className="text-[17px] font-bold text-ink">Insights</h2>
           <p className="text-[13px] text-muted">
-            Total spent: <span className="tabular-nums font-semibold text-ink">{formatMoney(totalSpentCents, currency)}</span>
+            Total spent:{' '}
+            <span className="tabular-nums font-semibold text-ink">
+              {formatMoney(data.totalSpentCents, currency)}
+            </span>
           </p>
         </div>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => toast.info('PDF export is coming in Phase 6.')}
-        >
+        <Button size="sm" variant="outline" onClick={handleExportPdf} disabled={exporting}>
           <FileDown className="h-4 w-4" />
-          <span>Export PDF</span>
+          <span>{exporting ? 'Exporting...' : 'Export PDF'}</span>
         </Button>
       </div>
 
@@ -187,7 +219,7 @@ export function InsightsTab({
         </div>
       </section>
 
-      {/* Paid per member horizontal bar */}
+      {/* Paid per member */}
       <section className="card-surface p-5 flex flex-col gap-3">
         <h3 className="text-[15px] font-bold text-ink">Paid per member</h3>
         <div className="h-52 w-full">
@@ -215,7 +247,7 @@ export function InsightsTab({
         </div>
       </section>
 
-      {/* Daily spend area chart */}
+      {/* Daily spend */}
       {dailyData.length > 0 && (
         <section className="card-surface p-5 flex flex-col gap-3">
           <h3 className="text-[15px] font-bold text-ink">Spend timeline</h3>

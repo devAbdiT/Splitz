@@ -98,6 +98,7 @@ export default function TripDashboardPage() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['trip-expenses', tripId] }),
       queryClient.invalidateQueries({ queryKey: ['trip-balances', tripId] }),
+      queryClient.invalidateQueries({ queryKey: ['trip-insights', tripId] }),
       queryClient.invalidateQueries({ queryKey: ['trip-members', tripId] }),
       queryClient.invalidateQueries({ queryKey: ['trip', tripId] }),
       queryClient.invalidateQueries({ queryKey: ['trips'] }),
@@ -461,9 +462,10 @@ export default function TripDashboardPage() {
           />
         ) : activeTab === 'insights' ? (
           <InsightsTab
+            tripId={tripId}
+            tripName={trip.name}
             currency={currency}
             expenses={expenses}
-            balances={balances}
             settlementHistory={balancesQuery.data?.settlementHistory || []}
           />
         ) : (

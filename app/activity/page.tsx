@@ -13,7 +13,7 @@ import { cn } from '@/lib/utils';
 
 interface ActivityItem {
   id: string;
-  type: 'expense' | 'settlement';
+  type: 'expense' | 'settlement' | 'audit';
   tripId: number;
   tripName: string;
   title: string;
@@ -22,6 +22,7 @@ interface ActivityItem {
   currency: string;
   category: string;
   timestamp: string;
+  relativeTime?: string;
 }
 
 export default function ActivityPage() {
@@ -70,6 +71,8 @@ export default function ActivityPage() {
               const meta =
                 item.type === 'settlement'
                   ? { emoji: '✅', tintClass: 'bg-owed-soft' }
+                  : item.type === 'audit'
+                  ? { emoji: '✏️', tintClass: 'bg-brand-soft' }
                   : getCategoryMeta(item.category);
 
               return (
@@ -96,19 +99,22 @@ export default function ActivityPage() {
                     </p>
                   </div>
                   <div className="text-right shrink-0">
-                    <p
-                      className={cn(
-                        'text-[14px] font-bold tabular-nums',
-                        item.type === 'settlement' ? 'text-owed' : 'text-ink'
-                      )}
-                    >
-                      {formatMoney(item.amountCents, item.currency)}
-                    </p>
+                    {item.amountCents > 0 && (
+                      <p
+                        className={cn(
+                          'text-[14px] font-bold tabular-nums',
+                          item.type === 'settlement' ? 'text-owed' : 'text-ink'
+                        )}
+                      >
+                        {formatMoney(item.amountCents, item.currency)}
+                      </p>
+                    )}
                     <p className="text-[12px] text-muted">
-                      {new Date(item.timestamp).toLocaleDateString('en-US', {
-                        month: 'short',
-                        day: 'numeric',
-                      })}
+                      {item.relativeTime ||
+                        new Date(item.timestamp).toLocaleDateString('en-US', {
+                          month: 'short',
+                          day: 'numeric',
+                        })}
                     </p>
                   </div>
                 </Link>
