@@ -73,15 +73,23 @@ export const expenses = pgTable(
     amountCents: integer('amount_cents').notNull(),
     currency: text('currency').notNull().default('USD'),
     exchangeRate: doublePrecision('exchange_rate').default(1.0),
+    // Expense amount converted into the trip's base currency at creation/edit time
+    // so historical balances never shift when exchange rates change later.
+    baseAmountCents: integer('base_amount_cents').notNull().default(0),
     date: text('date').notNull(),
     category: text('category'),
     paidById: integer('paid_by_id').references(() => users.id).notNull(),
+    createdById: integer('created_by_id').references(() => users.id),
+    receiptUrl: text('receipt_url'),
     splitType: text('split_type').notNull().default('equal'), // equal, custom, percentage
+    deletedAt: timestamp('deleted_at'),
     createdAt: timestamp('created_at').defaultNow(),
   },
   (table) => [
     index('expenses_trip_id_idx').on(table.tripId),
     index('expenses_paid_by_id_idx').on(table.paidById),
+    index('expenses_created_by_id_idx').on(table.createdById),
+    index('expenses_deleted_at_idx').on(table.deletedAt),
   ]
 );
 
@@ -93,6 +101,8 @@ export const expenseSplits = pgTable(
     userId: integer('user_id').references(() => users.id).notNull(),
     // Stored as integer cents so splits always sum exactly to the expense amountCents.
     amountCents: integer('amount_cents').notNull(),
+    // Same split converted into the trip's base currency (guaranteed to sum to expense.baseAmountCents).
+    baseAmountCents: integer('base_amount_cents').notNull().default(0),
     percentage: doublePrecision('percentage'),
   },
   (table) => [

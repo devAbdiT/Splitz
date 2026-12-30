@@ -30,9 +30,13 @@ export interface TripExpense {
   description: string;
   amountCents: number;
   currency: string;
+  exchangeRate?: number | null;
+  baseAmountCents?: number;
   date: string;
   category: string | null;
   splitType: string;
+  receiptUrl?: string | null;
+  createdById?: number | null;
   createdAt: string;
   paidBy: {
     id: number;
@@ -74,9 +78,19 @@ export interface SettlementHistoryItem {
   toUser: MemberBalance['user'];
 }
 
+export interface SettlementPlanMeta {
+  strategy: 'optimal' | 'greedy';
+  transferCount: number;
+  baselineCount: number;
+  savedCount: number;
+  fallbackReason?: 'group_too_large' | 'budget_exceeded';
+}
+
 export interface BalancesResponse {
   balances: MemberBalance[];
   proposedSettlements: ProposedSettlement[];
+  pendingSettlements: SettlementHistoryItem[];
   settlementHistory: SettlementHistoryItem[];
+  plan: SettlementPlanMeta;
   currentUserId: number;
 }

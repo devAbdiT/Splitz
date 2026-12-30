@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/src/db';
-import { expenses, tripMembers, users, expenseSplits, expenseAudits } from '@/src/db/schema';
-import { eq, desc, inArray } from 'drizzle-orm';
+import {
+  expenses,
+  tripMembers,
+  users,
+  expenseSplits,
+  expenseAudits,
+} from '@/src/db/schema';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import {
   apiError,
   findNonMembers,
@@ -9,11 +15,8 @@ import {
   requireTripMember,
 } from '@/src/lib/trip-access';
 import { createExpenseSchema, formatZodError } from '@/lib/schemas';
-import {
-  splitEvenly,
-  validateCustomSplit,
-  validatePercentageSplit,
-} from '@/lib/money';
+import { convertToBaseCents, getExchangeRate } from '@/lib/exchange-rates';
+import { computeExpenseSplits } from '@/lib/expense-service';
 
 export async function GET(
   req: NextRequest,
@@ -33,9 +36,13 @@ export async function GET(
         description: expenses.description,
         amountCents: expenses.amountCents,
         currency: expenses.currency,
+        exchangeRate: expenses.exchangeRate,
+        baseAmountCents: expenses.baseAmountCents,
         date: expenses.date,
         category: expenses.category,
         splitType: expenses.splitType,
+        receiptUrl: expenses.receiptUrl,
+        createdById: expenses.createdById,
         createdAt: expenses.createdAt,
         paidBy: {
           id: users.id,
@@ -46,7 +53,7 @@ export async function GET(
       })
       .from(expenses)
       .innerJoin(users, eq(expenses.paidById, users.id))
-      .where(eq(expenses.tripId, parsedId.tripId))
+      .where(and(eq(expenses.tripId, parsedId.tripId), isNull(expenses.deletedAt)))
       .orderBy(desc(expenses.date), desc(expenses.createdAt));
 
     const expenseIds = tripExpenses.map((e) => e.id);
@@ -57,6 +64,7 @@ export async function GET(
               expenseId: expenseSplits.expenseId,
               userId: expenseSplits.userId,
               amountCents: expenseSplits.amountCents,
+              baseAmountCents: expenseSplits.baseAmountCents,
               percentage: expenseSplits.percentage,
               userName: users.name,
               userEmail: users.email,
@@ -75,10 +83,9 @@ export async function GET(
     const enriched = tripExpenses.map((ex) => {
       const exSplits = splitsByExpense[ex.id] || [];
       const mySplit = exSplits.find((s) => s.userId === access.user.id);
-      const myShareCents = mySplit ? mySplit.amountCents : 0;
+      const myShareCents = mySplit ? mySplit.baseAmountCents : 0;
       const iPaid = ex.paidBy.id === access.user.id;
-      // Positive = you lent money; Negative = you borrowed money; 0 = not involved / settled.
-      const myNetCents = iPaid ? ex.amountCents - myShareCents : -myShareCents;
+      const myNetCents = iPaid ? ex.baseAmountCents - myShareCents : -myShareCents;
 
       return {
         ...ex,
@@ -126,6 +133,8 @@ export async function POST(
     description,
     amountCents,
     currency,
+    exchangeRate: clientRate,
+    receiptUrl,
     date,
     category,
     paidById,
@@ -149,6 +158,47 @@ export async function POST(
       );
     }
 
+    const baseCurrency = (access.trip.baseCurrency || 'USD').toUpperCase();
+    const expenseCurrency = (currency || baseCurrency).toUpperCase();
+
+    // Determine exchange rate to the trip's base currency.
+    let exchangeRate = 1;
+    if (expenseCurrency !== baseCurrency) {
+      if (clientRate && clientRate > 0) {
+        exchangeRate = clientRate;
+      } else {
+        const fetched = await getExchangeRate(expenseCurrency, baseCurrency);
+        if (!fetched) {
+          return apiError(
+            400,
+            `Could not fetch exchange rate for ${expenseCurrency} to ${baseCurrency}. Provide exchangeRate manually.`,
+            'RATE_REQUIRED'
+          );
+        }
+        exchangeRate = fetched.rate;
+      }
+    }
+
+    const baseAmountCents = convertToBaseCents(amountCents, exchangeRate);
+
+    const allMembers = await db
+      .select({ userId: tripMembers.userId })
+      .from(tripMembers)
+      .where(eq(tripMembers.tripId, parsedId.tripId));
+
+    const splitResult = computeExpenseSplits({
+      amountCents,
+      baseAmountCents,
+      splitType,
+      participantIds,
+      allMemberIds: allMembers.map((m) => m.userId),
+      splits,
+    });
+
+    if (!splitResult.ok) {
+      return apiError(400, splitResult.error, 'VALIDATION_ERROR');
+    }
+
     const newExpense = await db.transaction(async (tx) => {
       const [insertedExpense] = await tx
         .insert(expenses)
@@ -156,64 +206,27 @@ export async function POST(
           tripId: parsedId.tripId,
           description,
           amountCents,
-          currency: currency || access.trip.baseCurrency || 'USD',
+          currency: expenseCurrency,
+          exchangeRate,
+          baseAmountCents,
           date,
           category,
           paidById,
+          createdById: access.user.id,
+          receiptUrl: receiptUrl || null,
           splitType,
         })
         .returning();
 
-      if (splitType === 'equal') {
-        let targetUserIds: number[];
-        if (participantIds && participantIds.length > 0) {
-          targetUserIds = Array.from(new Set(participantIds));
-        } else {
-          const allMembers = await tx
-            .select({ userId: tripMembers.userId })
-            .from(tripMembers)
-            .where(eq(tripMembers.tripId, parsedId.tripId));
-          targetUserIds = allMembers.map((m) => m.userId);
-        }
-
-        const shares = splitEvenly(amountCents, targetUserIds.length);
-        await tx.insert(expenseSplits).values(
-          targetUserIds.map((userId, idx) => ({
-            expenseId: insertedExpense.id,
-            userId,
-            amountCents: shares[idx],
-          }))
-        );
-      } else if (splitType === 'custom' && splits) {
-        const check = validateCustomSplit(
-          amountCents,
-          splits.map((s) => ({ userId: s.userId, amountCents: s.amountCents ?? 0 }))
-        );
-        if (!check.valid) throw new Error(check.error);
-
-        await tx.insert(expenseSplits).values(
-          check.data.map((s) => ({
-            expenseId: insertedExpense.id,
-            userId: s.userId,
-            amountCents: s.amountCents,
-          }))
-        );
-      } else if (splitType === 'percentage' && splits) {
-        const check = validatePercentageSplit(
-          amountCents,
-          splits.map((s) => ({ userId: s.userId, percentage: s.percentage ?? 0 }))
-        );
-        if (!check.valid) throw new Error(check.error);
-
-        await tx.insert(expenseSplits).values(
-          check.data.map((s) => ({
-            expenseId: insertedExpense.id,
-            userId: s.userId,
-            amountCents: s.amountCents,
-            percentage: s.percentage,
-          }))
-        );
-      }
+      await tx.insert(expenseSplits).values(
+        splitResult.rows.map((row) => ({
+          expenseId: insertedExpense.id,
+          userId: row.userId,
+          amountCents: row.amountCents,
+          baseAmountCents: row.baseAmountCents,
+          percentage: row.percentage,
+        }))
+      );
 
       await tx.insert(expenseAudits).values({
         expenseId: insertedExpense.id,
