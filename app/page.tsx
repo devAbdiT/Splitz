@@ -1,249 +1,287 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { useAuth } from '@/src/components/AuthProvider';
-import { auth } from '@/src/lib/firebase';
-import { signOut } from 'firebase/auth';
+import React, { useMemo, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ThemeToggle } from '@/src/components/ThemeToggle';
-import { cn, getAvatarColor } from '@/lib/utils';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Archive, Plus, Search } from 'lucide-react';
+import { toast } from 'sonner';
+import { useAuth } from '@/src/components/AuthProvider';
+import { apiFetch, ApiError } from '@/lib/api';
+import { formatMoney } from '@/lib/money';
+import { getInitials, getTripTypeMeta } from '@/lib/ui-constants';
+import { AppShell } from '@/components/app-shell';
+import { NewTripSheet } from '@/components/new-trip-sheet';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+import { MoneyNumber } from '@/components/ui/money-number';
+import { cn } from '@/lib/utils';
 
-interface Trip {
+interface TripMemberPreview {
+  id: number;
+  name: string | null;
+  email: string;
+  avatarUrl: string | null;
+}
+
+interface TripItem {
   id: number;
   name: string;
   description: string | null;
   type: string;
+  coverImageUrl: string | null;
   baseCurrency: string;
   role: string;
+  myBalanceCents: number;
+  members: TripMemberPreview[];
 }
 
-export default function TripsDashboard() {
+interface TripsResponse {
+  trips: TripItem[];
+  summary: { owedCents: number; oweCents: number };
+}
+
+export default function TripsHomePage() {
   const { user } = useAuth();
   const router = useRouter();
-  const [trips, setTrips] = useState<Trip[]>([]);
-  const [loading, setLoading] = useState(true);
-  
-  // Create Trip Modal State
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [newTripName, setNewTripName] = useState('');
-  const [newTripDesc, setNewTripDesc] = useState('');
-  const [newTripType, setNewTripType] = useState('Travel');
+  const queryClient = useQueryClient();
 
-  useEffect(() => {
-    const fetchTrips = async () => {
-      try {
-        const token = await user?.getIdToken();
-        const res = await fetch('/api/trips', {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setTrips(data.trips);
-        }
-      } catch (error) {
-        console.error('Failed to fetch trips:', error);
-      } finally {
-        setLoading(false);
-      }
-    };
+  const [search, setSearch] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
 
-    if (user) {
-      fetchTrips();
-    }
-  }, [user]);
+  const { data, isLoading } = useQuery<TripsResponse>({
+    queryKey: ['trips', showArchived],
+    queryFn: () => apiFetch<TripsResponse>(`/api/trips${showArchived ? '?archived=1' : ''}`),
+    enabled: Boolean(user),
+  });
 
-  const handleCreateTrip = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTripName.trim()) return;
+  const filteredTrips = useMemo(() => {
+    const list = data?.trips || [];
+    const q = search.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.type.toLowerCase().includes(q) ||
+        (t.description || '').toLowerCase().includes(q)
+    );
+  }, [data?.trips, search]);
 
+  const handleCreateTrip = async (values: {
+    name: string;
+    description?: string | null;
+    type: string;
+    baseCurrency: string;
+  }) => {
     try {
-      const token = await user?.getIdToken();
-      const res = await fetch('/api/trips', {
+      const res = await apiFetch<{ trip: TripItem }>('/api/trips', {
         method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}` 
-        },
-        body: JSON.stringify({
-          name: newTripName,
-          description: newTripDesc,
-          type: newTripType,
-          baseCurrency: 'USD'
-        })
+        body: values,
       });
-
-      if (res.ok) {
-        const data = await res.json();
-        setTrips([data.trip, ...trips]);
-        setIsModalOpen(false);
-        setNewTripName('');
-        setNewTripDesc('');
-        setNewTripType('Travel');
-        router.push(`/trips/${data.trip.id}`);
-      }
-    } catch (error) {
-      console.error('Failed to create trip:', error);
+      await queryClient.invalidateQueries({ queryKey: ['trips'] });
+      toast.success(`Created "${res.trip.name}"`);
+      router.push(`/trips/${res.trip.id}`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Could not create trip');
+      throw err;
     }
   };
 
   if (!user) return null;
 
+  const owedCents = data?.summary.owedCents || 0;
+  const oweCents = data?.summary.oweCents || 0;
+
   return (
-    <div className="flex flex-col min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans transition-colors duration-200">
-      <header className="flex items-center justify-between px-4 sm:px-8 h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 bg-emerald-600 rounded-sm flex items-center justify-center text-white font-bold text-xl">$</div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-800 dark:text-slate-100 uppercase">Lunch Money</h1>
-        </div>
-        <div className="flex items-center gap-2">
-          <ThemeToggle />
-          <div className={cn(
-            "w-9 h-9 rounded-full border border-white/20 dark:border-slate-800/50 flex items-center justify-center font-bold text-white uppercase shadow-sm",
-            getAvatarColor(user.email || user.displayName || 'User')
-          )}>
-            {user.email?.charAt(0) || user.displayName?.charAt(0) || '?'}
-          </div>
-          <button 
-            onClick={() => signOut(auth)}
-            className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest hover:text-slate-800 dark:hover:text-slate-200"
-          >
-            Sign Out
-          </button>
+    <AppShell>
+      {/* Top App Bar */}
+      <header className="sticky top-0 z-30 border-b border-border bg-bg/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
+          <h1 className="text-[20px] font-extrabold tracking-tight text-ink">
+            Trips
+          </h1>
+          <Button size="sm" onClick={() => setSheetOpen(true)}>
+            <Plus className="h-4 w-4" />
+            <span>New trip</span>
+          </Button>
         </div>
       </header>
 
-      <main className="flex-1 p-4 sm:p-8 max-w-7xl mx-auto w-full">
-        <div className="flex items-center justify-between mb-8">
-          <h2 className="text-2xl font-black uppercase tracking-tight">Your Trips</h2>
-          <button 
-            onClick={() => setIsModalOpen(true)}
-            className="px-4 py-2 bg-emerald-600 text-white rounded text-xs font-bold uppercase tracking-widest shadow-md hover:bg-emerald-700 transition-colors"
+      <main className="mx-auto max-w-5xl px-4 sm:px-6 py-5 flex flex-col gap-5">
+        {/* Hero summary card (real DB totals) */}
+        <section
+          aria-label="Overall balance summary"
+          className="card-surface p-5 grid grid-cols-2 gap-4"
+        >
+          <div className="flex flex-col gap-1 min-w-0">
+            <span className="text-[13px] font-medium text-muted">You are owed</span>
+            {isLoading ? (
+              <Skeleton className="h-9 w-28" />
+            ) : (
+              <MoneyNumber
+                cents={owedCents}
+                showSign={owedCents > 0}
+                className="text-[26px] sm:text-[32px] font-extrabold leading-tight text-owed truncate"
+              />
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1 border-l border-border pl-4 min-w-0">
+            <span className="text-[13px] font-medium text-muted">You owe</span>
+            {isLoading ? (
+              <Skeleton className="h-9 w-28" />
+            ) : (
+              <MoneyNumber
+                cents={oweCents === 0 ? 0 : -oweCents}
+                className="text-[26px] sm:text-[32px] font-extrabold leading-tight text-owe truncate"
+              />
+            )}
+          </div>
+        </section>
+
+        {/* Search & Archived toggle */}
+        <div className="flex items-center gap-2.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search trips..."
+              className="pl-9"
+              aria-label="Search trips"
+            />
+          </div>
+          <Button
+            type="button"
+            variant={showArchived ? 'default' : 'outline'}
+            onClick={() => setShowArchived((prev) => !prev)}
+            className="shrink-0"
+            aria-pressed={showArchived}
           >
-            + New Trip
-          </button>
+            <Archive className="h-4 w-4" />
+            <span className="hidden sm:inline">Archived</span>
+          </Button>
         </div>
 
-        {loading ? (
-          <div className="text-center py-10 text-slate-500 dark:text-slate-400 text-sm font-bold uppercase tracking-widest animate-pulse">
-            Loading Trips...
+        {/* Trip Cards */}
+        {isLoading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {[1, 2, 3].map((i) => (
+              <Skeleton key={i} className="h-40 rounded-[16px]" />
+            ))}
           </div>
-        ) : trips.length === 0 ? (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-10 text-center flex flex-col items-center shadow-sm">
-            <div className="w-16 h-16 bg-slate-100 dark:bg-slate-800 rounded-full flex items-center justify-center mb-4">
-              <span className="text-2xl text-slate-400 dark:text-slate-500">✈️</span>
+        ) : filteredTrips.length === 0 ? (
+          <div className="card-surface p-10 flex flex-col items-center text-center gap-3">
+            <div className="h-14 w-14 rounded-full bg-brand-soft flex items-center justify-center text-[28px]">
+              {showArchived ? '📦' : '🧳'}
             </div>
-            <h3 className="text-lg font-bold text-slate-800 dark:text-slate-100 mb-2">No trips yet</h3>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mb-6">Create a trip to start splitting expenses with friends.</p>
-            <button 
-              onClick={() => setIsModalOpen(true)}
-              className="px-6 py-3 bg-emerald-600 dark:bg-emerald-700 text-white rounded font-black text-sm uppercase tracking-widest shadow-md hover:bg-emerald-700 dark:hover:bg-emerald-600 transition-colors"
-            >
-              Create Your First Trip
-            </button>
+            <h2 className="text-[18px] font-bold text-ink">
+              {showArchived
+                ? 'No archived trips'
+                : search
+                ? 'No matching trips'
+                : 'No trips yet'}
+            </h2>
+            <p className="text-[14px] text-muted max-w-xs">
+              {showArchived
+                ? 'Trips you archive will show up here.'
+                : 'Start a group for your next trip, dinner, or apartment bills.'}
+            </p>
+            {!showArchived && !search && (
+              <Button className="mt-2" onClick={() => setSheetOpen(true)}>
+                <Plus className="h-4 w-4" />
+                Create your first trip
+              </Button>
+            )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-            {trips.map((trip) => (
-              <div 
-                key={trip.id} 
-                onClick={() => router.push(`/trips/${trip.id}`)}
-                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-sm p-6 cursor-pointer hover:shadow-md hover:border-emerald-500 dark:hover:border-emerald-500 transition-all group flex flex-col"
-              >
-                <div className="flex justify-between items-start mb-4">
-                  <div>
-                    <h3 className="text-lg font-black text-slate-900 dark:text-slate-100 group-hover:text-emerald-700 dark:group-hover:text-emerald-400 transition-colors">{trip.name}</h3>
-                    <span className="inline-block mt-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-widest bg-emerald-50 dark:bg-emerald-900/30 px-2 py-0.5 rounded">
-                      {trip.type}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {filteredTrips.map((trip) => {
+              const meta = getTripTypeMeta(trip.type);
+              const bal = trip.myBalanceCents;
+              const shownMembers = trip.members.slice(0, 4);
+              const extraCount = Math.max(0, trip.members.length - shownMembers.length);
+
+              return (
+                <Link
+                  key={trip.id}
+                  href={`/trips/${trip.id}`}
+                  className="card-surface overflow-hidden flex flex-col transition-transform active:scale-[0.99] hover:border-brand/50"
+                >
+                  {/* Cover strip */}
+                  <div
+                    className={cn(
+                      'h-20 px-4 flex items-center justify-between bg-gradient-to-br border-b border-border',
+                      meta.gradient
+                    )}
+                  >
+                    <span className="text-[32px]" aria-hidden="true">
+                      {meta.emoji}
                     </span>
+                    <Badge variant="neutral">{trip.type}</Badge>
                   </div>
-                  <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest bg-slate-100 dark:bg-slate-800 px-2 py-1 rounded">
-                    {trip.role}
-                  </span>
-                </div>
-                {trip.description && (
-                  <p className="text-sm text-slate-500 dark:text-slate-400 line-clamp-2 mb-4 flex-1">
-                    {trip.description}
-                  </p>
-                )}
-                <div className="mt-auto pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                  <span className="text-xs font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest">Base: {trip.baseCurrency}</span>
-                  <span className="text-xs font-bold text-emerald-600 dark:text-emerald-500 uppercase tracking-tighter group-hover:underline">View Trip</span>
-                </div>
-              </div>
-            ))}
+
+                  {/* Body */}
+                  <div className="p-4 flex flex-col gap-3">
+                    <div className="min-w-0">
+                      <h2 className="text-[17px] font-bold text-ink truncate">
+                        {trip.name}
+                      </h2>
+                      {trip.description && (
+                        <p className="text-[13px] text-muted truncate mt-0.5">
+                          {trip.description}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      {/* Avatar stack */}
+                      <div className="flex items-center -space-x-2">
+                        {shownMembers.map((m) => (
+                          <Avatar key={m.id} className="h-7 w-7 ring-2 ring-surface">
+                            {m.avatarUrl && <AvatarImage src={m.avatarUrl} alt={m.name || m.email} />}
+                            <AvatarFallback className="text-[10px]">
+                              {getInitials(m.name, m.email)}
+                            </AvatarFallback>
+                          </Avatar>
+                        ))}
+                        {extraCount > 0 && (
+                          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-surface-muted text-[11px] font-semibold text-muted ring-2 ring-surface">
+                            +{extraCount}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Balance chip */}
+                      {bal > 0 ? (
+                        <Badge variant="owed" className="tabular-nums">
+                          You&apos;re owed +{formatMoney(bal, trip.baseCurrency)}
+                        </Badge>
+                      ) : bal < 0 ? (
+                        <Badge variant="owe" className="tabular-nums">
+                          You owe -{formatMoney(Math.abs(bal), trip.baseCurrency)}
+                        </Badge>
+                      ) : (
+                        <Badge variant="settled">Settled up</Badge>
+                      )}
+                    </div>
+                  </div>
+                </Link>
+              );
+            })}
           </div>
         )}
       </main>
 
-      {/* Create Trip Modal */}
-      {isModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-lg shadow-xl w-full max-w-md overflow-hidden flex flex-col">
-            <div className="p-6 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center bg-slate-50/50 dark:bg-slate-950/50">
-              <h3 className="font-black uppercase tracking-tight text-slate-800 dark:text-slate-100">Create New Trip</h3>
-              <button 
-                onClick={() => setIsModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                ✕
-              </button>
-            </div>
-            <form onSubmit={handleCreateTrip} className="p-6 flex flex-col gap-4">
-              <div className="flex flex-col gap-1">
-                <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest">Trip Name</label>
-                <input
-                  type="text"
-                  value={newTripName}
-                  onChange={(e) => setNewTripName(e.target.value)}
-                  required
-                  autoFocus
-                  className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors"
-                  placeholder="e.g. Iceland Road Trip &apos;24"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest">Trip Type</label>
-                <select
-                  value={newTripType}
-                  onChange={(e) => setNewTripType(e.target.value)}
-                  className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors"
-                >
-                  <option value="Travel">Travel</option>
-                  <option value="Event">Event</option>
-                  <option value="House">House</option>
-                  <option value="Other">Other</option>
-                </select>
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest">Description (Optional)</label>
-                <textarea
-                  value={newTripDesc}
-                  onChange={(e) => setNewTripDesc(e.target.value)}
-                  rows={3}
-                  className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-colors resize-none"
-                  placeholder="A brief description of the trip..."
-                />
-              </div>
-              <div className="mt-4 flex gap-3">
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="flex-1 py-3 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-black text-sm uppercase tracking-widest hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!newTripName.trim()}
-                  className="flex-1 py-3 bg-emerald-600 text-white rounded font-black text-sm uppercase tracking-widest shadow-md hover:bg-emerald-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Create Trip
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-    </div>
+      <NewTripSheet
+        open={sheetOpen}
+        onOpenChange={setSheetOpen}
+        onSubmitTrip={handleCreateTrip}
+      />
+    </AppShell>
   );
 }

@@ -1,63 +1,93 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser } from '@/src/lib/auth-server';
 import { db } from '@/src/db';
-import { trips, tripMembers, invites } from '@/src/db/schema';
-import { eq, and } from 'drizzle-orm';
+import { invites } from '@/src/db/schema';
+import { eq, and, gt } from 'drizzle-orm';
 import crypto from 'crypto';
 import QRCode from 'qrcode';
+import { apiError, parseTripId, requireTripAdmin } from '@/src/lib/trip-access';
+import { formatZodError, inviteActionSchema } from '@/lib/schemas';
 
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const tripId = parseInt(id, 10);
-  if (isNaN(tripId)) return NextResponse.json({ error: 'Invalid trip ID' }, { status: 400 });
+  const parsedId = parseTripId(id);
+  if ('response' in parsedId) return parsedId.response;
 
-  const user = await getAuthenticatedUser(req);
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const access = await requireTripAdmin(req, parsedId.tripId);
+  if ('response' in access) return access.response;
+
+  // Allow an empty body (defaults to { regenerate: false }).
+  let rawBody: unknown = {};
+  const text = await req.text();
+  if (text.trim().length > 0) {
+    try {
+      rawBody = JSON.parse(text);
+    } catch {
+      return apiError(400, 'Invalid JSON body', 'INVALID_JSON');
+    }
+  }
+
+  const parsed = inviteActionSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiError(400, formatZodError(parsed.error), 'VALIDATION_ERROR');
+  }
+
+  const { regenerate } = parsed.data;
+  const protocol = req.headers.get('x-forwarded-proto') || 'http';
+  const host = req.headers.get('host') || 'localhost:3000';
+  const baseUrl = (process.env.APP_URL || `${protocol}://${host}`).replace(/\/$/, '');
 
   try {
-    // Verify admin role
-    const membership = await db
-      .select()
-      .from(tripMembers)
-      .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, user.id)));
+    // Reuse the existing active invite unless the admin explicitly asked to regenerate.
+    if (!regenerate) {
+      const existing = await db
+        .select()
+        .from(invites)
+        .where(and(eq(invites.tripId, parsedId.tripId), gt(invites.expiresAt, new Date())));
 
-    if (membership.length === 0 || membership[0].role !== 'admin') {
-      return NextResponse.json({ error: 'Unauthorized to generate invites' }, { status: 403 });
+      if (existing.length > 0) {
+        const active = existing[0];
+        return NextResponse.json({
+          inviteUrl: `${baseUrl}/invite/${active.token}`,
+          qrCodeUrl: active.qrCodeUrl,
+          expiresAt: active.expiresAt,
+          reused: true,
+        });
+      }
     }
 
-    // Generate token
     const token = crypto.randomBytes(16).toString('hex');
-    
-    // Construct the invite URL
-    const protocol = req.headers.get('x-forwarded-proto') || 'http';
-    const host = req.headers.get('host') || 'localhost:3000';
-    const baseUrl = process.env.APP_URL || `${protocol}://${host}`;
     const inviteUrl = `${baseUrl}/invite/${token}`;
-
-    // Generate QR code Data URI
     const qrCodeUrl = await QRCode.toDataURL(inviteUrl);
 
-    // Set expiration (e.g., 7 days from now)
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
-    // Insert into DB
-    const [newInvite] = await db
-      .insert(invites)
-      .values({
-        tripId,
-        token,
-        qrCodeUrl,
-        expiresAt,
-      })
-      .returning();
+    // Enforce ONE active invite per trip by deleting old invites inside a transaction.
+    const newInvite = await db.transaction(async (tx) => {
+      await tx.delete(invites).where(eq(invites.tripId, parsedId.tripId));
+      const [inserted] = await tx
+        .insert(invites)
+        .values({
+          tripId: parsedId.tripId,
+          token,
+          qrCodeUrl,
+          expiresAt,
+        })
+        .returning();
+      return inserted;
+    });
 
-    return NextResponse.json({ inviteUrl, qrCodeUrl: newInvite.qrCodeUrl, expiresAt: newInvite.expiresAt });
+    return NextResponse.json({
+      inviteUrl,
+      qrCodeUrl: newInvite.qrCodeUrl,
+      expiresAt: newInvite.expiresAt,
+      reused: false,
+    });
   } catch (error) {
     console.error('Error generating invite:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }

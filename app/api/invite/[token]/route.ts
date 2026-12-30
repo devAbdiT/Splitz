@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAuthenticatedUser } from '@/src/lib/auth-server';
 import { db } from '@/src/db';
-import { trips, tripMembers, invites } from '@/src/db/schema';
+import { trips, tripMembers, invites, users } from '@/src/db/schema';
 import { eq, and, gt } from 'drizzle-orm';
+import { apiError, requireUser } from '@/src/lib/trip-access';
 
 export async function GET(
-  req: NextRequest,
+  _req: NextRequest,
   { params }: { params: Promise<{ token: string }> }
 ) {
   const { token } = await params;
@@ -15,20 +15,41 @@ export async function GET(
       .select({
         tripName: trips.name,
         tripDescription: trips.description,
+        tripType: trips.type,
         tripId: trips.id,
+        archivedAt: trips.archivedAt,
       })
       .from(invites)
       .innerJoin(trips, eq(invites.tripId, trips.id))
       .where(and(eq(invites.token, token), gt(invites.expiresAt, new Date())));
 
     if (inviteData.length === 0) {
-      return NextResponse.json({ error: 'Invite not found or expired' }, { status: 404 });
+      return apiError(404, 'Invite not found or expired', 'INVITE_INVALID');
     }
 
-    return NextResponse.json({ trip: inviteData[0] });
+    if (inviteData[0].archivedAt) {
+      return apiError(410, 'This trip has been archived and cannot be joined', 'TRIP_ARCHIVED');
+    }
+
+    const { tripId, tripName, tripDescription, tripType } = inviteData[0];
+
+    const members = await db
+      .select({
+        id: users.id,
+        name: users.name,
+        avatarUrl: users.avatarUrl,
+      })
+      .from(tripMembers)
+      .innerJoin(users, eq(tripMembers.userId, users.id))
+      .where(eq(tripMembers.tripId, tripId))
+      .limit(6);
+
+    return NextResponse.json({
+      trip: { tripId, tripName, tripDescription, tripType, members },
+    });
   } catch (error) {
     console.error('Error fetching invite:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }
 
@@ -38,39 +59,41 @@ export async function POST(
 ) {
   const { token } = await params;
 
-  const user = await getAuthenticatedUser(req);
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const auth = await requireUser(req);
+  if ('response' in auth) return auth.response;
 
   try {
     const inviteData = await db
-      .select()
+      .select({
+        tripId: invites.tripId,
+        archivedAt: trips.archivedAt,
+      })
       .from(invites)
+      .innerJoin(trips, eq(invites.tripId, trips.id))
       .where(and(eq(invites.token, token), gt(invites.expiresAt, new Date())));
 
     if (inviteData.length === 0) {
-      return NextResponse.json({ error: 'Invite not found or expired' }, { status: 404 });
+      return apiError(404, 'Invite not found or expired', 'INVITE_INVALID');
+    }
+
+    if (inviteData[0].archivedAt) {
+      return apiError(410, 'This trip has been archived and cannot be joined', 'TRIP_ARCHIVED');
     }
 
     const tripId = inviteData[0].tripId;
 
-    // Check if user is already a member
-    const existingMember = await db
-      .select()
-      .from(tripMembers)
-      .where(and(eq(tripMembers.tripId, tripId), eq(tripMembers.userId, user.id)));
-
-    if (existingMember.length === 0) {
-      // Add user as a member
-      await db.insert(tripMembers).values({
+    await db
+      .insert(tripMembers)
+      .values({
         tripId,
-        userId: user.id,
+        userId: auth.user.id,
         role: 'member',
-      });
-    }
+      })
+      .onConflictDoNothing({ target: [tripMembers.tripId, tripMembers.userId] });
 
     return NextResponse.json({ success: true, tripId });
   } catch (error) {
     console.error('Error accepting invite:', error);
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }
