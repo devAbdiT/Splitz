@@ -154,6 +154,10 @@ export const createSettlementSchema = z
     path: ['toUserId'],
   });
 
+export const settlementActionSchema = z.object({
+  action: z.enum(['confirm', 'cancel']),
+});
+
 // ---------------------------------------------------------------------------
 // Invites & Members
 // ---------------------------------------------------------------------------

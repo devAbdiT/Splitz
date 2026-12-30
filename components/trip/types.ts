@@ -78,9 +78,19 @@ export interface SettlementHistoryItem {
   toUser: MemberBalance['user'];
 }
 
+export interface SettlementPlanMeta {
+  strategy: 'optimal' | 'greedy';
+  transferCount: number;
+  baselineCount: number;
+  savedCount: number;
+  fallbackReason?: 'group_too_large' | 'budget_exceeded';
+}
+
 export interface BalancesResponse {
   balances: MemberBalance[];
   proposedSettlements: ProposedSettlement[];
+  pendingSettlements: SettlementHistoryItem[];
   settlementHistory: SettlementHistoryItem[];
+  plan: SettlementPlanMeta;
   currentUserId: number;
 }

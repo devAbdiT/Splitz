@@ -211,7 +211,7 @@ export default function TripDashboardPage() {
     }
   };
 
-  const handleMarkPaid = async (st: ProposedSettlement) => {
+  const handleMarkPaid = async (st: ProposedSettlement, note?: string) => {
     try {
       await apiFetch(`/api/trips/${tripId}/settlements`, {
         method: 'POST',
@@ -219,12 +219,29 @@ export default function TripDashboardPage() {
           fromUserId: st.fromUser.id,
           toUserId: st.toUser.id,
           amountCents: st.amountCents,
+          note: note || undefined,
         },
       });
       await invalidateTrip();
-      toast.success('Payment marked as paid');
+      toast.success('Sent for confirmation');
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : 'Could not record payment');
+    }
+  };
+
+  const handleSettlementAction = async (
+    settlementId: number,
+    action: 'confirm' | 'cancel'
+  ) => {
+    try {
+      await apiFetch(`/api/trips/${tripId}/settlements/${settlementId}`, {
+        method: 'PATCH',
+        body: { action },
+      });
+      await invalidateTrip();
+      toast.success(action === 'confirm' ? 'Payment confirmed' : 'Payment canceled');
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Action failed');
     }
   };
 
@@ -411,10 +428,14 @@ export default function TripDashboardPage() {
             currency={currency}
             balances={balances}
             proposedSettlements={balancesQuery.data?.proposedSettlements || []}
+            pendingSettlements={balancesQuery.data?.pendingSettlements || []}
             settlementHistory={balancesQuery.data?.settlementHistory || []}
+            plan={balancesQuery.data?.plan}
             currentUserId={currentUserId}
             currentRole={role}
             onMarkPaid={handleMarkPaid}
+            onConfirmSettlement={(id) => handleSettlementAction(id, 'confirm')}
+            onCancelSettlement={(id) => handleSettlementAction(id, 'cancel')}
           />
         ) : activeTab === 'insights' ? (
           <InsightsTab

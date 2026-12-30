@@ -35,7 +35,6 @@ export async function POST(
   const { fromUserId, toUserId, amountCents, note } = parsed.data;
 
   try {
-    // Security check 1: both users must be members of this trip.
     const nonMembers = await findNonMembers(parsedId.tripId, [fromUserId, toUserId]);
     if (nonMembers.length > 0) {
       return apiError(
@@ -45,7 +44,6 @@ export async function POST(
       );
     }
 
-    // Security check 2: only the payer, receiver, or a trip admin may record this settlement.
     const isParty = access.user.id === fromUserId || access.user.id === toUserId;
     const isAdmin = access.role === 'admin';
     if (!isParty && !isAdmin) {
@@ -56,6 +54,7 @@ export async function POST(
       );
     }
 
+    // Create as 'pending' so the receiver (or an admin) can confirm before balances change.
     const [insertedSettlement] = await db
       .insert(settlements)
       .values({
@@ -64,8 +63,8 @@ export async function POST(
         toUserId,
         amountCents,
         note: note || null,
-        status: 'settled',
-        settledAt: new Date(),
+        status: 'pending',
+        settledAt: null,
       })
       .returning();
 

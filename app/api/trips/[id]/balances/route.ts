@@ -9,19 +9,13 @@ import {
 } from '@/src/db/schema';
 import { eq, and, desc, isNull } from 'drizzle-orm';
 import { apiError, parseTripId, requireTripMember } from '@/src/lib/trip-access';
+import { computeBalances, computeSettlementPlan } from '@/lib/settlement';
 
 interface BalanceUser {
   id: number;
   name: string | null;
   email: string;
   avatarUrl: string | null;
-}
-
-interface MemberBalance {
-  user: BalanceUser;
-  netBalanceCents: number;
-  totalPaidCents: number;
-  totalOwedCents: number;
 }
 
 export async function GET(
@@ -48,31 +42,27 @@ export async function GET(
       .where(eq(tripMembers.tripId, parsedId.tripId));
 
     const userById: Record<number, BalanceUser> = {};
-    const balanceMap: Record<number, MemberBalance> = {};
+    const paidByMap: Record<number, number> = {};
+    const owedByMap: Record<number, number> = {};
+
     for (const m of members) {
       userById[m.id] = m;
-      balanceMap[m.id] = {
-        user: m,
-        netBalanceCents: 0,
-        totalPaidCents: 0,
-        totalOwedCents: 0,
-      };
+      paidByMap[m.id] = 0;
+      owedByMap[m.id] = 0;
     }
 
-    // All balances are computed in the trip's base currency using baseAmountCents,
-    // and ignore soft-deleted expenses (deletedAt IS NULL).
-    const [tripExpenses, tripSplits, tripSettlements] = await Promise.all([
+    const [tripExpenses, tripSplits, allSettlements] = await Promise.all([
       db
         .select({
           paidById: expenses.paidById,
-          baseAmountCents: expenses.baseAmountCents,
+          amountCents: expenses.baseAmountCents,
         })
         .from(expenses)
         .where(and(eq(expenses.tripId, parsedId.tripId), isNull(expenses.deletedAt))),
       db
         .select({
           userId: expenseSplits.userId,
-          baseAmountCents: expenseSplits.baseAmountCents,
+          amountCents: expenseSplits.baseAmountCents,
         })
         .from(expenseSplits)
         .innerJoin(expenses, eq(expenseSplits.expenseId, expenses.id))
@@ -88,76 +78,40 @@ export async function GET(
           note: settlements.note,
         })
         .from(settlements)
-        .where(and(eq(settlements.tripId, parsedId.tripId), eq(settlements.status, 'settled')))
-        .orderBy(desc(settlements.settledAt)),
+        .where(eq(settlements.tripId, parsedId.tripId))
+        .orderBy(desc(settlements.id)),
     ]);
 
     for (const ex of tripExpenses) {
-      if (balanceMap[ex.paidById]) {
-        balanceMap[ex.paidById].totalPaidCents += ex.baseAmountCents;
-        balanceMap[ex.paidById].netBalanceCents += ex.baseAmountCents;
-      }
+      if (ex.paidById in paidByMap) paidByMap[ex.paidById] += ex.amountCents;
+    }
+    for (const sp of tripSplits) {
+      if (sp.userId in owedByMap) owedByMap[sp.userId] += sp.amountCents;
     }
 
-    for (const split of tripSplits) {
-      if (balanceMap[split.userId]) {
-        balanceMap[split.userId].totalOwedCents += split.baseAmountCents;
-        balanceMap[split.userId].netBalanceCents -= split.baseAmountCents;
-      }
-    }
+    // Use the pure settlement engine (integer cents only; pending rows ignored in balances).
+    const netMap = computeBalances(
+      members.map((m) => m.id),
+      tripExpenses,
+      tripSplits,
+      allSettlements
+    );
+    const plan = computeSettlementPlan(netMap);
 
-    for (const st of tripSettlements) {
-      if (balanceMap[st.fromUserId]) {
-        balanceMap[st.fromUserId].netBalanceCents += st.amountCents;
-      }
-      if (balanceMap[st.toUserId]) {
-        balanceMap[st.toUserId].netBalanceCents -= st.amountCents;
-      }
-    }
+    const balances = members.map((m) => ({
+      user: m,
+      netBalanceCents: netMap.get(m.id) ?? 0,
+      totalPaidCents: paidByMap[m.id] ?? 0,
+      totalOwedCents: owedByMap[m.id] ?? 0,
+    }));
 
-    const debtors: { id: number; amountCents: number }[] = [];
-    const creditors: { id: number; amountCents: number }[] = [];
+    const proposedSettlements = plan.transfers.map((t) => ({
+      fromUser: userById[t.fromUserId],
+      toUser: userById[t.toUserId],
+      amountCents: t.amountCents,
+    }));
 
-    for (const b of Object.values(balanceMap)) {
-      if (b.netBalanceCents < 0) {
-        debtors.push({ id: b.user.id, amountCents: Math.abs(b.netBalanceCents) });
-      } else if (b.netBalanceCents > 0) {
-        creditors.push({ id: b.user.id, amountCents: b.netBalanceCents });
-      }
-    }
-
-    debtors.sort((a, b) => b.amountCents - a.amountCents);
-    creditors.sort((a, b) => b.amountCents - a.amountCents);
-
-    const proposedSettlements: {
-      fromUser: BalanceUser;
-      toUser: BalanceUser;
-      amountCents: number;
-    }[] = [];
-
-    let i = 0;
-    let j = 0;
-    while (i < debtors.length && j < creditors.length) {
-      const debtor = debtors[i];
-      const creditor = creditors[j];
-      const transferCents = Math.min(debtor.amountCents, creditor.amountCents);
-
-      if (transferCents > 0) {
-        proposedSettlements.push({
-          fromUser: balanceMap[debtor.id].user,
-          toUser: balanceMap[creditor.id].user,
-          amountCents: transferCents,
-        });
-      }
-
-      debtor.amountCents -= transferCents;
-      creditor.amountCents -= transferCents;
-
-      if (debtor.amountCents === 0) i++;
-      if (creditor.amountCents === 0) j++;
-    }
-
-    const history = tripSettlements.map((st) => ({
+    const mapSettlement = (st: (typeof allSettlements)[number]) => ({
       id: st.id,
       amountCents: st.amountCents,
       status: st.status,
@@ -175,12 +129,23 @@ export async function GET(
         email: '',
         avatarUrl: null,
       },
-    }));
+    });
+
+    const settlementHistory = allSettlements.map(mapSettlement);
+    const pendingSettlements = settlementHistory.filter((s) => s.status === 'pending');
 
     return NextResponse.json({
-      balances: Object.values(balanceMap),
+      balances,
       proposedSettlements,
-      settlementHistory: history,
+      pendingSettlements,
+      settlementHistory,
+      plan: {
+        strategy: plan.strategy,
+        transferCount: plan.transferCount,
+        baselineCount: plan.baselineCount,
+        savedCount: plan.savedCount,
+        fallbackReason: plan.fallbackReason,
+      },
       currentUserId: access.user.id,
     });
   } catch (error) {
