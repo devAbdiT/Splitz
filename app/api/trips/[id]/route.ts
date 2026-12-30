@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/src/db';
-import { trips } from '@/src/db/schema';
-import { eq } from 'drizzle-orm';
+import { expenses, trips } from '@/src/db/schema';
+import { and, count, eq, isNull } from 'drizzle-orm';
 import {
   apiError,
   parseTripId,
@@ -21,7 +21,16 @@ export async function GET(
   const access = await requireTripMember(req, parsedId.tripId);
   if ('response' in access) return access.response;
 
-  return NextResponse.json({ trip: access.trip, role: access.role });
+  const [{ total }] = await db
+    .select({ total: count() })
+    .from(expenses)
+    .where(and(eq(expenses.tripId, parsedId.tripId), isNull(expenses.deletedAt)));
+
+  return NextResponse.json({
+    trip: access.trip,
+    role: access.role,
+    expenseCount: Number(total || 0),
+  });
 }
 
 export async function PUT(
@@ -47,9 +56,28 @@ export async function PUT(
     return apiError(400, formatZodError(parsed.error), 'VALIDATION_ERROR');
   }
 
-  const { name, description, type, baseCurrency } = parsed.data;
+  const { name, description, type, baseCurrency, coverImageUrl } = parsed.data;
 
   try {
+    // Lock base currency once the trip has any active expenses so history never shifts.
+    if (
+      baseCurrency !== undefined &&
+      baseCurrency.toUpperCase() !== (access.trip.baseCurrency || 'USD').toUpperCase()
+    ) {
+      const [{ total }] = await db
+        .select({ total: count() })
+        .from(expenses)
+        .where(and(eq(expenses.tripId, parsedId.tripId), isNull(expenses.deletedAt)));
+
+      if (Number(total || 0) > 0) {
+        return apiError(
+          409,
+          'Base currency cannot be changed after expenses have been added.',
+          'CURRENCY_LOCKED'
+        );
+      }
+    }
+
     const [updatedTrip] = await db
       .update(trips)
       .set({
@@ -57,6 +85,7 @@ export async function PUT(
         ...(description !== undefined ? { description } : {}),
         ...(type !== undefined ? { type } : {}),
         ...(baseCurrency !== undefined ? { baseCurrency } : {}),
+        ...(coverImageUrl !== undefined ? { coverImageUrl } : {}),
       })
       .where(eq(trips.id, parsedId.tripId))
       .returning();
@@ -80,7 +109,6 @@ export async function DELETE(
   if ('response' in access) return access.response;
 
   try {
-    // Archive trip (soft delete so history is preserved).
     await db
       .update(trips)
       .set({ archivedAt: new Date() })

@@ -21,6 +21,7 @@ interface PeopleTabProps {
   isAdmin: boolean;
   onInvite: () => void;
   onMakeAdmin: (member: TripMember) => Promise<void>;
+  onDemoteMember: (member: TripMember) => Promise<void>;
   onRemoveMember: (member: TripMember) => Promise<void>;
   onLeaveTrip: () => Promise<void>;
 }
@@ -31,6 +32,7 @@ export function PeopleTab({
   isAdmin,
   onInvite,
   onMakeAdmin,
+  onDemoteMember,
   onRemoveMember,
   onLeaveTrip,
 }: PeopleTabProps) {
@@ -98,9 +100,13 @@ export function PeopleTab({
                       </button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      {m.role !== 'admin' && (
+                      {m.role !== 'admin' ? (
                         <DropdownMenuItem onClick={() => onMakeAdmin(m)}>
                           <Shield className="h-4 w-4" /> Make admin
+                        </DropdownMenuItem>
+                      ) : (
+                        <DropdownMenuItem onClick={() => onDemoteMember(m)}>
+                          <Shield className="h-4 w-4" /> Demote to member
                         </DropdownMenuItem>
                       )}
                       <DropdownMenuItem

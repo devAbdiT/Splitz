@@ -68,7 +68,12 @@ export default function ProfilePage() {
       if (auth.currentUser) {
         await updateProfile(auth.currentUser, { displayName: displayName.trim() });
       }
-      await queryClient.invalidateQueries({ queryKey: ['profile'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['profile'] }),
+        queryClient.invalidateQueries({ queryKey: ['trips'] }),
+        queryClient.invalidateQueries({ queryKey: ['trip-members'] }),
+        queryClient.invalidateQueries({ queryKey: ['trip-balances'] }),
+      ]);
       toast.success('Profile saved');
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : 'Could not save profile');

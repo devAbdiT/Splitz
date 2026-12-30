@@ -66,7 +66,10 @@ export default function TripDashboardPage() {
 
   const tripQuery = useQuery({
     queryKey: ['trip', tripId],
-    queryFn: () => apiFetch<{ trip: TripData; role: string }>(`/api/trips/${tripId}`),
+    queryFn: () =>
+      apiFetch<{ trip: TripData; role: string; expenseCount: number }>(
+        `/api/trips/${tripId}`
+      ),
     enabled: Boolean(user) && Number.isFinite(tripId),
   });
 
@@ -270,6 +273,8 @@ export default function TripDashboardPage() {
     name: string;
     description: string;
     type: string;
+    baseCurrency?: string;
+    coverImageUrl?: string | null;
   }) => {
     try {
       await apiFetch(`/api/trips/${tripId}`, { method: 'PUT', body: values });
@@ -277,6 +282,16 @@ export default function TripDashboardPage() {
       toast.success('Trip updated');
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : 'Could not update trip');
+    }
+  };
+
+  const handleRevokeInvite = async () => {
+    try {
+      await apiFetch(`/api/trips/${tripId}/invite`, { method: 'DELETE' });
+      setInviteData({ inviteUrl: '', qrCodeUrl: '', expiresAt: '' });
+      toast.success('Invite link revoked');
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Could not revoke invite');
     }
   };
 
@@ -294,11 +309,18 @@ export default function TripDashboardPage() {
   const handleMemberAction = async (
     body:
       | { action: 'updateRole'; userId: number; role: 'admin' | 'member' }
-      | { action: 'remove'; userId: number },
+      | { action: 'remove'; userId: number }
+      | { action: 'leave' },
     successMsg: string
   ) => {
     try {
       await apiFetch(`/api/trips/${tripId}/members`, { method: 'PATCH', body });
+      if (body.action === 'leave') {
+        await queryClient.invalidateQueries({ queryKey: ['trips'] });
+        toast.success(successMsg);
+        router.push('/');
+        return;
+      }
       await invalidateTrip();
       toast.success(successMsg);
     } catch (err) {
@@ -456,15 +478,21 @@ export default function TripDashboardPage() {
                 `${m.name || m.email} is now an admin`
               )
             }
+            onDemoteMember={(m) =>
+              handleMemberAction(
+                { action: 'updateRole', userId: m.id, role: 'member' },
+                `${m.name || m.email} is now a member`
+              )
+            }
             onRemoveMember={(m) =>
               handleMemberAction(
                 { action: 'remove', userId: m.id },
                 `Removed ${m.name || m.email}`
               )
             }
-            onLeaveTrip={async () => {
-              toast.info('Leaving a trip will be enabled in a future update.');
-            }}
+            onLeaveTrip={() =>
+              handleMemberAction({ action: 'leave' }, 'You left the trip')
+            }
           />
         )}
       </main>
@@ -509,11 +537,13 @@ export default function TripDashboardPage() {
             loading={inviteLoading}
             isAdmin={isAdmin}
             onRegenerate={() => loadInvite(true)}
+            onRevoke={handleRevokeInvite}
           />
           <TripSettingsSheet
             open={settingsOpen}
             onOpenChange={setSettingsOpen}
             trip={trip}
+            expenseCount={tripQuery.data?.expenseCount || 0}
             onSave={handleSaveSettings}
             onArchive={handleArchive}
           />

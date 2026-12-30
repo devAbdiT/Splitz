@@ -67,6 +67,7 @@ export const updateTripSchema = z
     description: z.string().trim().max(500).optional().nullable(),
     type: z.enum(TRIP_TYPES).optional(),
     baseCurrency: currencySchema.optional(),
+    coverImageUrl: z.string().trim().url('Cover image URL must be valid').max(1500).optional().nullable(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'Provide at least one field to update',
@@ -174,6 +175,9 @@ export const memberActionSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('remove'),
     userId: positiveIdSchema,
+  }),
+  z.object({
+    action: z.literal('leave'),
   }),
 ]);
 
