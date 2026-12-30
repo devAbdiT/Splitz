@@ -17,6 +17,7 @@ interface InviteSheetProps {
   loading: boolean;
   isAdmin: boolean;
   onRegenerate: () => void;
+  onRevoke: () => void;
 }
 
 export function InviteSheet({
@@ -28,6 +29,7 @@ export function InviteSheet({
   loading,
   isAdmin,
   onRegenerate,
+  onRevoke,
 }: InviteSheetProps) {
   const handleCopy = async () => {
     if (!inviteUrl) return;
@@ -132,6 +134,18 @@ export function InviteSheet({
             </Button>
           )}
         </div>
+        {isAdmin && inviteUrl && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="text-owe hover:bg-owe-soft w-full"
+            onClick={onRevoke}
+            disabled={loading}
+          >
+            Revoke invite link
+          </Button>
+        )}
       </div>
     </ResponsiveSheet>
   );

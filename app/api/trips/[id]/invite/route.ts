@@ -18,7 +18,6 @@ export async function POST(
   const access = await requireTripAdmin(req, parsedId.tripId);
   if ('response' in access) return access.response;
 
-  // Allow an empty body (defaults to { regenerate: false }).
   let rawBody: unknown = {};
   const text = await req.text();
   if (text.trim().length > 0) {
@@ -40,7 +39,6 @@ export async function POST(
   const baseUrl = (process.env.APP_URL || `${protocol}://${host}`).replace(/\/$/, '');
 
   try {
-    // Reuse the existing active invite unless the admin explicitly asked to regenerate.
     if (!regenerate) {
       const existing = await db
         .select()
@@ -65,7 +63,6 @@ export async function POST(
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
-    // Enforce ONE active invite per trip by deleting old invites inside a transaction.
     const newInvite = await db.transaction(async (tx) => {
       await tx.delete(invites).where(eq(invites.tripId, parsedId.tripId));
       const [inserted] = await tx
@@ -88,6 +85,26 @@ export async function POST(
     });
   } catch (error) {
     console.error('Error generating invite:', error);
+    return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
+  }
+}
+
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const { id } = await params;
+  const parsedId = parseTripId(id);
+  if ('response' in parsedId) return parsedId.response;
+
+  const access = await requireTripAdmin(req, parsedId.tripId);
+  if ('response' in access) return access.response;
+
+  try {
+    await db.delete(invites).where(eq(invites.tripId, parsedId.tripId));
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error('Error revoking invite:', error);
     return apiError(500, 'Internal Server Error', 'INTERNAL_ERROR');
   }
 }

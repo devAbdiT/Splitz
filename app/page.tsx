@@ -91,6 +91,16 @@ export default function TripsHomePage() {
     }
   };
 
+  const handleRestoreTrip = async (tripId: number, tripName: string) => {
+    try {
+      await apiFetch(`/api/trips/${tripId}/restore`, { method: 'POST' });
+      await queryClient.invalidateQueries({ queryKey: ['trips'] });
+      toast.success(`Restored "${tripName}"`);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Could not restore trip');
+    }
+  };
+
   if (!user) return null;
 
   const owedCents = data?.summary.owedCents || 0;
@@ -256,8 +266,19 @@ export default function TripsHomePage() {
                         )}
                       </div>
 
-                      {/* Balance chip */}
-                      {bal > 0 ? (
+                      {/* Balance chip / Restore action */}
+                      {showArchived && trip.role === 'admin' ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            handleRestoreTrip(trip.id, trip.name);
+                          }}
+                        >
+                          Restore
+                        </Button>
+                      ) : bal > 0 ? (
                         <Badge variant="owed" className="tabular-nums">
                           You&apos;re owed +{formatMoney(bal, trip.baseCurrency)}
                         </Badge>
